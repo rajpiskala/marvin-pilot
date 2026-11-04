@@ -8,6 +8,11 @@ import pytest
 
 from marvin_pilot.compiler import compile_operation
 from marvin_pilot.errors import LivePreconditionError, PlanSemanticError, PlanSyntaxError
+from marvin_pilot.field_registry import (
+    compile_fields_for_target,
+    live_field_matches,
+    recurring_task_field_matches,
+)
 from marvin_pilot.plan_io import canonical_plan_bytes, parse_plan_bytes
 from marvin_pilot.prepare import SnapshotReader, parse_draft_bytes, prepare_draft, rebase_plan_live
 from marvin_pilot.visualizer import build_plan_view
@@ -394,6 +399,48 @@ def test_prepare_preserves_relative_order_and_reconstructs_duration_and_orbit() 
     assert operation.before.estimatedTimeDuration == "15m"
     assert operation.before.orbit is False
     assert operation.siblingOrder.afterId == "task-2"
+
+
+@pytest.mark.parametrize("target_type", ["task", "recurringTask"])
+@pytest.mark.parametrize(("native_before", "expected"), [(0, "0m"), (None, None)])
+def test_prepare_preserves_zero_estimate_and_rebase_still_rejects_drift(
+    target_type: str, native_before: int | None, expected: str | None
+) -> None:
+    source = documents()
+    source[-1]["timeEstimate"] = native_before
+    if target_type == "recurringTask":
+        source[-1].update(db="RecurringTasks", recurringType="task", type="weekly")
+    value = draft_value()
+    value["operations"] = [
+        {
+            "operationId": "set-estimate",
+            "action": "update",
+            "target": {"type": target_type, "id": "task-1"},
+            "after": {"estimatedTimeDuration": "10m"},
+            "reason": "Supply an estimate without losing the exact stored before-value.",
+        }
+    ]
+    plan = prepare_draft(
+        parse_draft_bytes(json.dumps(value).encode()), SnapshotReader(source), now_ms=NOW_MS
+    )
+    operation = plan.operations[0]
+    assert operation.before.estimatedTimeDuration == expected
+    assert compile_fields_for_target(target_type, {"estimatedTimeDuration": expected}) == {
+        "timeEstimate": native_before
+    }
+    matcher = recurring_task_field_matches if target_type == "recurringTask" else live_field_matches
+    assert matcher("estimatedTimeDuration", expected, source[-1])
+    assert not matcher("estimatedTimeDuration", "0m" if expected is None else None, source[-1])
+    if native_before == 0:
+        rebase_plan_live(
+            plan, SnapshotReader(source), account_reader=AccountReader(), now_ms=NOW_MS + 1_000
+        )
+    source[-1]["timeEstimate"] = 60_000
+    assert not matcher("estimatedTimeDuration", expected, source[-1])
+    with pytest.raises(LivePreconditionError, match="semantic review is required"):
+        rebase_plan_live(
+            plan, SnapshotReader(source), account_reader=AccountReader(), now_ms=NOW_MS + 2_000
+        )
 
 
 def test_prepare_resolves_one_normalized_backup_title_but_rejects_ambiguity() -> None:

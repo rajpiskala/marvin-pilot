@@ -475,7 +475,7 @@ def _before_fields(target_type: str, after: ItemFields, document: dict[str, Any]
         elif field == "scheduledDate":
             values[field] = None if raw in {None, "", "unassigned"} else raw
         elif field == "estimatedTimeDuration":
-            if raw in {None, 0}:
+            if raw is None:
                 values[field] = None
             else:
                 try:
