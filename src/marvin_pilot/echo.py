@@ -188,15 +188,27 @@ def _simple_successor_fields(source, series, next_day: date, reader) -> dict[str
         raise LivePreconditionError("echo continuation requires a normalized task parent")
     if series.get("note"):
         fields["note"] = series["note"]
-    labels = series.get("labelIds") or []
-    active = source.get("labelIds") or []
-    if labels or active:
-        metadata = {label["_id"]: label for label in reader.get_labels() if "_id" in label}
-        for identifier in {*labels, *active}:
-            if identifier not in metadata or metadata[identifier].get("groupId"):
-                raise LivePreconditionError("echo continuation cannot verify ungrouped labels")
-        if labels:
-            fields["labels"] = [{"id": identifier} for identifier in labels]
+    labels = series.get("labelIds")
+    if labels is not None and (
+        not isinstance(labels, list)
+        or any(not isinstance(identifier, str) or not identifier.strip() for identifier in labels)
+        or len(set(labels)) != len(labels)
+    ):
+        raise LivePreconditionError("echo recurrence has invalid label references")
+    if labels:
+        # Native echo copies the template's ordered label IDs, including labels in
+        # groups. Source-only labels stay on the completed occurrence.
+        known = {
+            label["_id"]
+            for label in reader.get_labels()
+            if "_id" in label and label.get("deletedAt") in (None, "")
+        }
+        if any(identifier not in known for identifier in labels):
+            raise LivePreconditionError(
+                "echo successor references a label no longer available in Marvin",
+                check="echo-successor-labels",
+            )
+        fields["labels"] = [{"id": identifier} for identifier in labels]
     estimate = series.get("timeEstimate") or source.get("timeEstimate") or 0
     if estimate:
         try:

@@ -23,7 +23,7 @@ from marvin_pilot.reverter import execute_revert
 NOW = 1_788_550_400_000
 
 
-def echo_plan(engine, *, timestamp="present", sections=(None, None)):
+def echo_plan(engine, *, timestamp="present", sections=(None, None), labels=(None, None)):
     server, client = engine
     now = int(datetime(2026, 11, 21, 18, tzinfo=UTC).timestamp() * 1000)
     server.documents["source"] = {
@@ -56,6 +56,9 @@ def echo_plan(engine, *, timestamp="present", sections=(None, None)):
     for id_, section in zip(("source", "series"), sections, strict=True):
         if section is not None:
             server.documents[id_]["customSection"] = section
+    for id_, label_ids in zip(("source", "series"), labels, strict=True):
+        if label_ids is not None:
+            server.documents[id_]["labelIds"] = label_ids
     draft = parse_draft_bytes(
         json.dumps(
             {
@@ -84,7 +87,12 @@ def test_echo_prepare_apply_and_revert_recover_both_documents(
 ):
     server, client = engine
     sections = ("one-off-section", "template-section") if timestamp != "present" else (None, None)
-    plan, now = echo_plan(engine, timestamp=timestamp, sections=sections)
+    labels = (["one-off-label"], ["second-label", "first-label"])
+    client.api.get_labels = lambda: [
+        {"_id": "first-label", "groupId": "label-group"},
+        {"_id": "second-label"},
+    ]
+    plan, now = echo_plan(engine, timestamp=timestamp, sections=sections, labels=labels)
     monkeypatch.setattr("marvin_pilot.preflight.time.time_ns", lambda: now * 1_000_000)
 
     def clock():
@@ -95,6 +103,7 @@ def test_echo_prepare_apply_and_revert_recover_both_documents(
     assert source.echoContinuation.sourceRevision == "1-source"
     assert source.expectedUpdatedAt == (42 if timestamp == "present" else None)
     assert successor.after.customSectionId == sections[1]
+    assert [label.id for label in successor.after.labels] == labels[1]
     assert successor.after.scheduledDate == "2026-11-21"
     assert successor.after.estimatedTimeDuration == "10m"
     assert validate_plan_live(plan, client, now_ms=now).valid
@@ -119,6 +128,8 @@ def test_echo_prepare_apply_and_revert_recover_both_documents(
     assert server.documents[next_id].get("customSection") == sections[1]
     assert "customSectionId" not in server.documents[next_id]
     assert server.documents["source"].get("customSection") == sections[0]
+    assert server.documents[next_id]["labelIds"] == labels[1]
+    assert server.documents["source"]["labelIds"] == labels[0]
     assert server.documents["series"]["_rev"] == "1-series"
     with pytest.raises(PlanSemanticError, match="together"):
         execute_revert(
@@ -145,6 +156,7 @@ def test_echo_prepare_apply_and_revert_recover_both_documents(
     assert next_id not in server.documents
     assert server.documents["source"]["done"] is False
     assert server.documents["source"].get("customSection") == sections[0]
+    assert server.documents["source"]["labelIds"] == labels[0]
     assert server.documents["series"]["_rev"] == "1-series"
 
 
@@ -185,6 +197,16 @@ def test_echo_plan_cannot_drop_or_unlink_reviewed_successor(engine):
 def test_echo_source_only_section_is_not_copied(engine):
     plan, _ = echo_plan(engine, sections=("one-off-section", None))
     assert "customSectionId" not in plan.operations[1].after.model_fields_set
+
+
+def test_echo_rejects_a_label_removed_after_preparation(engine):
+    server, client = engine
+    client.api.get_labels = lambda: [{"_id": "known-label", "groupId": "label-group"}]
+    plan, now = echo_plan(engine, labels=(None, ["known-label"]))
+    client.api.get_labels = lambda: [{"_id": "known-label", "deletedAt": now}]
+    result = validate_plan_live(plan, client, now_ms=now, fail_fast=True)
+    assert result.diagnostics[0].check == "echo-successor-labels"
+    assert not server.batches
 
 
 def test_echo_rejects_a_successor_with_a_different_section(engine):

@@ -906,8 +906,9 @@ complete only the source. To opt in to a reviewed continuation, use the experime
 engine and put `"echoTimezone": "America/Los_Angeles"` (or the actual IANA zone) on that compact
 draft's `complete` operation. Supply the exact occurrence ID and a `completedAt` for its
 current scheduled date. `prepare --live` emits an explicitly linked completion and successor
-create. The successor takes its custom Today section from the recurrence template, not an
-override on the completed occurrence. Review both operations before applying with the same engine.
+create. The successor takes its custom Today section and verified labels (including grouped
+labels) from the recurrence template, not overrides on the old occurrence. Review both
+operations before applying with the same engine.
 
 The first version supports only an unpaused one-day series without an existing successor,
 weekday/end-date restrictions, or unsupported coupled fields. It does not support echo Trash,
