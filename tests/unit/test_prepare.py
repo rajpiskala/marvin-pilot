@@ -187,6 +187,74 @@ def test_prepare_fills_identity_before_lock_uuid_and_paths() -> None:
     assert [node.title for node in create.display.afterPath] == ["Work", "New project"]
 
 
+def test_prepare_and_rebase_use_plan_boundaries_when_ancestor_moves_and_renames() -> None:
+    source = documents()
+    source.extend(
+        [
+            {"_id": "archive", "db": "Categories", "type": "category", "title": "Archive"},
+            {
+                "_id": "nested",
+                "db": "Categories",
+                "type": "project",
+                "title": "Notes",
+                "parentId": "project-1",
+            },
+            {
+                "_id": "task-2",
+                "db": "Tasks",
+                "title": "Review notes",
+                "parentId": "project-1",
+                "updatedAt": 43,
+            },
+        ]
+    )
+    source[3]["parentId"] = "nested"
+    value = draft_value()
+    value["operations"] = [
+        {
+            "operationId": "edit-early",
+            "action": "update",
+            "target": {"type": "task", "id": "task-1"},
+            "reason": "Clarify the next action.",
+            "after": {"title": "Finish the work"},
+        },
+        {
+            "operationId": "relocate-project",
+            "action": "update",
+            "target": {"type": "project", "id": "project-1"},
+            "reason": "File the archived work in its new home.",
+            "after": {"title": "Archived project", "parent": {"id": "archive"}},
+        },
+        {
+            "operationId": "edit-late",
+            "action": "update",
+            "target": {"type": "task", "id": "task-2"},
+            "reason": "Clarify the verification.",
+            "after": {"title": "Verify the results"},
+        },
+    ]
+    plan = prepare_draft(
+        parse_draft_bytes(json.dumps(value).encode()), SnapshotReader(source), now_ms=NOW_MS
+    )
+    refreshed = rebase_plan_live(
+        plan, SnapshotReader(source), account_reader=AccountReader(), now_ms=NOW_MS + 1000
+    )
+    for candidate in (plan, refreshed):
+        early, project, late = candidate.operations
+        assert [n.title for n in early.display.beforePath] == ["Work", "Old project", "Notes"]
+        assert [n.title for n in early.display.afterPath] == [
+            "Archive",
+            "Archived project",
+            "Notes",
+        ]
+        assert [n.title for n in project.display.beforePath] == ["Work"]
+        assert [n.title for n in project.display.afterPath] == ["Archive"]
+        assert [n.title for n in late.display.beforePath] == ["Work", "Old project"]
+        assert [n.title for n in late.display.afterPath] == ["Archive", "Archived project"]
+        assert early.expectedUpdatedAt == 42 and late.expectedUpdatedAt == 43
+        assert "parent" not in early.after.model_fields_set | late.after.model_fields_set
+
+
 @pytest.mark.parametrize("target_type", ["task", "project"])
 @pytest.mark.parametrize("live", [False, True])
 def test_prepare_and_refresh_chain_lock_only_initial_state(target_type: str, live: bool) -> None:

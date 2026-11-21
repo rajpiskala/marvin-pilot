@@ -118,6 +118,7 @@ from marvin_pilot.plan_set import (
     PlanSetChildReceipt,
     PlanSetReceiptV1,
     ProjectedReader,
+    combine_plan_set,
     combined_preview_plan,
     find_latest_plan_set_receipt,
     find_latest_plan_set_revert,
@@ -453,6 +454,24 @@ def _read_limited_argument(path: str, *, label: str) -> bytes:
     if len(raw) > MAX_PLAN_BYTES:
         _fail(PlanSyntaxError(f"{label} exceeds the {MAX_PLAN_BYTES}-byte safety limit"))
     return raw
+
+
+@app.command("combine")
+def combine_command(
+    plan_set_path: Annotated[Path, typer.Argument(help="Dependency-ordered plan-set manifest.")],
+    output: Annotated[
+        Path | None,
+        typer.Option(
+            "--output", "-o", help="Create a new plan file; default writes JSON to stdout."
+        ),
+    ] = None,
+) -> None:
+    """Derive one validated plan from an existing set, without reading or writing Marvin."""
+    try:
+        combined = combine_plan_set(load_plan_set(plan_set_path))
+        _write_or_print(prepared_plan_json(combined), output)
+    except MarvinPilotError as exc:
+        _fail(exc)
 
 
 @app.command("prepare")

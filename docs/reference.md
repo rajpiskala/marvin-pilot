@@ -528,6 +528,7 @@ it returns documents whose stored day equals DATE and explicitly does not claim 
 | `marvin-pilot context today --live`   | Get authoritative Today context and ancestry |
 | `marvin-pilot prepare INPUT …`        | Compile intent or safely rebase plan metadata |
 | `marvin-pilot stage INPUT …`          | Stage a locked artifact, live diagnostics, and a review diff |
+| `marvin-pilot combine MANIFEST …`    | Derive one plan and its hierarchy from compatible phases |
 | `marvin-pilot validate PLAN`          | Strictly validate a plan offline           |
 | `marvin-pilot validate PLAN --live`   | Collect read-only live diagnostics         |
 | `marvin-pilot describe PLAN`          | Describe as text, Markdown, or JSON         |
@@ -869,6 +870,28 @@ Live validation projects successful earlier phases over a shared read cache, app
 runs phases forward, and revert uses the recorded child receipts in reverse dependency order.
 Plan-set parent receipts are integrity checked and link every child receipt. `revert --only` can
 select operation IDs across phases.
+
+### One plan for one cleanup
+
+When the work is one approval, prefer a single draft. `prepare` and `prepare --rebase-live` derive
+ancestor paths for the whole plan. If an early operation edits a task and a later one moves or
+renames the task's project, the preview shows the task under the original hierarchy on the left
+and the final hierarchy on the right. That does not add a move operation to the task.
+
+To combine already prepared, compatible phases, run:
+
+```console
+marvin-pilot combine cleanup.plan-set.json --output cleanup.plan.json
+marvin-pilot visualize cleanup.plan.json
+```
+
+`combine` is offline. It creates a new plan with the same account, writes, before values and
+revision locks. It preserves phase order and carries explicit phase prerequisites to the
+operations in each dependent phase. Pilot re-derives the ancestor paths and runs the usual
+single-plan validation. If the evidence is contradictory or the workflow still requires a phase
+boundary (for example, completing a project that was just created), keep the manifest.
+The original files and receipts are untouched; approvals and apply history do not transfer.
+Review and live-validate the new artifact before considering an apply.
 
 ### Recurring tasks
 
