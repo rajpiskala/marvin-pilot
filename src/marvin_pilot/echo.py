@@ -201,13 +201,19 @@ def _echo_context(reader, source_id: str, series_id: str):
     return source, series, siblings, paused
 
 
-def prepare_echo_link(operation, reader, *, now_ms: int, timezone: str, successor_id: str):
+def prepare_echo_link(
+    operation, reader, *, now_ms: int, timezone: str, successor_id: str, source_revision: Any
+):
     recurrence = operation.target.recurrence
     if recurrence is None:
         raise LivePreconditionError("echo continuation requires an explicitly resolved occurrence")
     source, series, siblings, paused = _echo_context(
         reader, operation.target.id, recurrence.seriesId
     )
+    if not isinstance(source_revision, str) or not source_revision:
+        raise LivePreconditionError("echo completion requires an exact source database revision")
+    if source.get("_rev") != source_revision:
+        raise LivePreconditionError("echo source changed during preparation; prepare again")
     if (
         series.get("title") != recurrence.seriesTitle
         or source.get("title") != operation.target.title
@@ -224,6 +230,7 @@ def prepare_echo_link(operation, reader, *, now_ms: int, timezone: str, successo
         )
     link = DailyEchoLink(
         sourceId=operation.target.id,
+        sourceRevision=source_revision,
         seriesId=recurrence.seriesId,
         seriesRevision=series["_rev"],
         successorId=successor_id,
@@ -243,13 +250,23 @@ def verify_echo_operation(
     if link is None:
         return
     source, series, siblings, paused = _echo_context(reader, link.sourceId, link.seriesId)
+    applying_successor = isinstance(operation, CreateOperation) and applying
+    if (
+        not applying_successor
+        and link.sourceRevision is not None
+        and source.get("_rev") != link.sourceRevision
+    ):
+        raise LivePreconditionError(
+            "echo source changed after review; prepare and review again",
+            check="echo-source-revision",
+        )
     if series["_rev"] != link.seriesRevision:
         raise LivePreconditionError("echo recurrence changed after review")
     today = echo_day(link.timezone, now_ms, link.completedAt)
     if today.isoformat() != link.reviewedOn:
         raise LivePreconditionError("echo plan crossed a local day boundary; prepare it again")
     completed = date.fromisoformat(link.completedOn)
-    if isinstance(operation, CreateOperation) and applying:
+    if applying_successor:
         if (
             source.get("done") is not True
             or source.get("day") != link.completedOn

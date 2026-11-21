@@ -797,6 +797,7 @@ class DailyEchoLink(ClosedModel):
     """Reviewed identity and calendar context shared by a completion and its successor."""
 
     sourceId: StrictStr
+    sourceRevision: StrictStr | None = None
     seriesId: StrictStr
     seriesRevision: StrictStr
     successorId: StrictStr
@@ -810,6 +811,13 @@ class DailyEchoLink(ClosedModel):
     @classmethod
     def validate_echo_identifier(cls, value: str) -> str:
         return _non_empty(value, "echo identity", maximum=500)
+
+    @field_validator("sourceRevision")
+    @classmethod
+    def validate_source_revision(cls, value: str | None) -> str:
+        if value is None:
+            raise ValueError("omit sourceRevision for a legacy timestamp-locked plan")
+        return _non_empty(value, "echo source revision", maximum=500)
 
     @field_validator("reviewedOn", "completedOn", "successorDay")
     @classmethod

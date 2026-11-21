@@ -830,6 +830,18 @@
           "title": "Sourceid",
           "type": "string"
         },
+        "sourceRevision": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Sourcerevision"
+        },
         "successorDay": {
           "title": "Successorday",
           "type": "string"

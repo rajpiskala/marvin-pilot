@@ -23,7 +23,7 @@ from marvin_pilot.reverter import execute_revert
 NOW = 1_788_550_400_000
 
 
-def echo_plan(engine):
+def echo_plan(engine, *, timestamp="present"):
     server, client = engine
     now = int(datetime(2026, 11, 21, 18, tzinfo=UTC).timestamp() * 1000)
     server.documents["source"] = {
@@ -39,6 +39,10 @@ def echo_plan(engine):
         "recurring": True,
         "recurringTaskId": "series",
     }
+    if timestamp == "missing":
+        server.documents["source"].pop("updatedAt")
+    elif timestamp == "null":
+        server.documents["source"]["updatedAt"] = None
     server.documents["series"] = {
         "_id": "series",
         "_rev": "1-series",
@@ -71,9 +75,12 @@ def echo_plan(engine):
     return prepare_draft(draft, SnapshotReader([], live=client), now_ms=now), now
 
 
-def test_echo_prepare_apply_and_revert_recover_both_documents(engine, tmp_path, monkeypatch):
+@pytest.mark.parametrize("timestamp", ["present", "null", "missing"])
+def test_echo_prepare_apply_and_revert_recover_both_documents(
+    engine, tmp_path, monkeypatch, timestamp
+):
     server, client = engine
-    plan, now = echo_plan(engine)
+    plan, now = echo_plan(engine, timestamp=timestamp)
     monkeypatch.setattr("marvin_pilot.preflight.time.time_ns", lambda: now * 1_000_000)
 
     def clock():
@@ -81,6 +88,8 @@ def test_echo_prepare_apply_and_revert_recover_both_documents(engine, tmp_path, 
 
     source, successor = plan.operations
     assert source.echoContinuation == successor.echoContinuation
+    assert source.echoContinuation.sourceRevision == "1-source"
+    assert source.expectedUpdatedAt == (42 if timestamp == "present" else None)
     assert successor.after.scheduledDate == "2026-11-21"
     assert successor.after.estimatedTimeDuration == "10m"
     assert validate_plan_live(plan, client, now_ms=now).valid
@@ -162,6 +171,53 @@ def test_echo_plan_cannot_drop_or_unlink_reviewed_successor(engine):
     value["operations"].pop()
     with pytest.raises(PlanSemanticError, match="followed by"):
         parse_plan_bytes(json.dumps(value).encode())
+
+
+@pytest.mark.parametrize("timestamp", ["present", "null", "missing"])
+def test_echo_source_revision_detects_edits_without_timestamp_changes(engine, timestamp):
+    server, client = engine
+    plan, now = echo_plan(engine, timestamp=timestamp)
+    server.documents["source"].update({"_rev": "2-foreign", "note": "Edited elsewhere"})
+    result = validate_plan_live(plan, client, now_ms=now, fail_fast=True)
+    assert not result.valid
+    assert [diagnostic.check for diagnostic in result.diagnostics] == ["echo-source-revision"]
+    assert not server.batches
+
+
+def test_echo_rechecks_source_revision_after_approval(engine, tmp_path, monkeypatch):
+    server, client = engine
+    plan, now = echo_plan(engine, timestamp="missing")
+    monkeypatch.setattr("marvin_pilot.preflight.time.time_ns", lambda: now * 1_000_000)
+
+    def approve(_):
+        server.documents["source"]["_rev"] = "2-after-review"
+        return True
+
+    with pytest.raises(PartialMutationError):
+        execute_apply(
+            plan,
+            canonical_plan_bytes(plan),
+            client=client,
+            history=HistoryStore(tmp_path / "history"),
+            approve=approve,
+            now_ms=lambda: now,
+        )
+    assert server.documents["source"]["done"] is False
+    assert not server.batches
+
+
+@pytest.mark.parametrize("timestamp", ["present", "missing"])
+def test_legacy_echo_plan_still_requires_a_timestamp_when_revision_is_omitted(engine, timestamp):
+    plan, _ = echo_plan(engine, timestamp=timestamp)
+    value = json.loads(canonical_plan_bytes(plan))
+    for operation in value["operations"]:
+        operation["echoContinuation"].pop("sourceRevision")
+    raw = json.dumps(value).encode()
+    if timestamp == "missing":
+        with pytest.raises(PlanSemanticError, match="pin the exact source"):
+            parse_plan_bytes(raw)
+    else:
+        assert parse_plan_bytes(raw).operations[0].expectedUpdatedAt == 42
 
 
 def test_partial_echo_refuses_foreign_successor_and_can_undo_source_only(

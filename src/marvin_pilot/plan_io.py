@@ -128,7 +128,7 @@ def _validate_echo_pairs(plan: ChangePlanV1) -> None:
             not isinstance(operation, CompleteOperation)
             or operation.target.type != "task"
             or operation.target.recurrence is None
-            or operation.expectedUpdatedAt is None
+            or (operation.expectedUpdatedAt is None and link.sourceRevision is None)
             or operation.target.id != link.sourceId
             or operation.target.recurrence.seriesId != link.seriesId
             or operation.target.recurrence.scheduledDate != link.completedOn

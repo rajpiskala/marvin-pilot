@@ -910,8 +910,9 @@ create. Review the date and both operations before applying with the same engine
 
 The first version supports only an unpaused one-day series without an existing successor,
 weekday/end-date restrictions, or unsupported coupled fields. It does not support echo Trash,
-history-only completion, or unattended apply. It rechecks the live series and successor state
-before each write. Re-prepare if the plan crosses a local day boundary. A fully applied pair
+history-only completion, or unattended apply. It pins the occurrence's database revision even
+when Marvin provides no `updatedAt`, and rechecks the live series and successor state before
+each write. Re-prepare if the plan crosses a local day boundary. A fully applied pair
 can be reverted together from its receipt, with the successor removed first; do not blindly
 retry after a partial apply.
 

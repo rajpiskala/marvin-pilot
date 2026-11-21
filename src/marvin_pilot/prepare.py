@@ -698,8 +698,8 @@ def prepare_draft(
             and draft_operation.echoTimezone is not None
             and isinstance(operation, CompleteOperation)
         ):
-            if operation.repairHistory or operation.expectedUpdatedAt is None:
-                raise LivePreconditionError("echo completion requires an exact timestamp lock")
+            if operation.repairHistory:
+                raise LivePreconditionError("echo continuation cannot repair completion history")
             successor_id = str(uuid4())
             link, fields = prepare_echo_link(
                 operation,
@@ -707,6 +707,7 @@ def prepare_draft(
                 now_ms=now_ms,
                 timezone=draft_operation.echoTimezone,
                 successor_id=successor_id,
+                source_revision=document.get("_rev"),
             )
             operation = operation.model_copy(update={"echoContinuation": link})
             operations.append(operation)
