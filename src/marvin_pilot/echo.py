@@ -129,7 +129,6 @@ def _simple_successor_fields(source, series, next_day: date, reader) -> dict[str
         "isStarred",
         "isFrogged",
         "taskSize",
-        "customSection",
         "sectionId",
         "dailySection",
         "bonusSection",
@@ -140,7 +139,6 @@ def _simple_successor_fields(source, series, next_day: date, reader) -> dict[str
     unsupported_source = (
         "subtasks",
         "reviewDate",
-        "customSection",
         "sectionId",
         "dailySection",
         "bonusSection",
@@ -157,15 +155,32 @@ def _simple_successor_fields(source, series, next_day: date, reader) -> dict[str
         "attachments",
         "workedOnAt",
     )
-    if any(series.get(key) for key in unsupported_template) or any(
-        source.get(key) for key in unsupported_source
-    ):
+    unsupported = [f"series.{key}" for key in unsupported_template if series.get(key)] + [
+        f"source.{key}" for key in unsupported_source if source.get(key)
+    ]
+    for key in ("dueIn", "startIn", "endIn"):
+        offset = series.get(key)
+        if type(offset) in (int, float) and (key == "startIn" or offset >= 0):
+            unsupported.append(f"series.{key}")
+    if unsupported:
         raise LivePreconditionError(
-            "echo continuation cannot preserve this instance's extra features"
+            "echo continuation cannot preserve these fields: " + ", ".join(unsupported),
+            check="echo-unsupported-fields",
         )
     if "(copy this note)" in (source.get("note") or ""):
         raise LivePreconditionError("echo continuation cannot preserve special note-copy behavior")
     fields: dict[str, Any] = {"title": title, "scheduledDate": next_day.isoformat()}
+    # Marvin applies the recurrence's placement after copying the old occurrence.
+    # A per-occurrence override stays on that occurrence; it is not inherited.
+    custom_section = series.get("customSection")
+    if custom_section not in (None, ""):
+        if (
+            not isinstance(custom_section, str)
+            or not custom_section.strip()
+            or len(custom_section) > 500
+        ):
+            raise LivePreconditionError("echo recurrence has an invalid custom section")
+        fields["customSectionId"] = custom_section
     parent = source.get("parentId")
     if parent not in (None, "", "root", "unassigned"):
         fields["parent"] = {"id": parent}

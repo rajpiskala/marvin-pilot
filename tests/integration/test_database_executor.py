@@ -23,7 +23,7 @@ from marvin_pilot.reverter import execute_revert
 NOW = 1_788_550_400_000
 
 
-def echo_plan(engine, *, timestamp="present"):
+def echo_plan(engine, *, timestamp="present", sections=(None, None)):
     server, client = engine
     now = int(datetime(2026, 11, 21, 18, tzinfo=UTC).timestamp() * 1000)
     server.documents["source"] = {
@@ -53,6 +53,9 @@ def echo_plan(engine, *, timestamp="present"):
         "title": "Fictional daily echo",
         "timeEstimate": 600_000,
     }
+    for id_, section in zip(("source", "series"), sections, strict=True):
+        if section is not None:
+            server.documents[id_]["customSection"] = section
     draft = parse_draft_bytes(
         json.dumps(
             {
@@ -80,7 +83,8 @@ def test_echo_prepare_apply_and_revert_recover_both_documents(
     engine, tmp_path, monkeypatch, timestamp
 ):
     server, client = engine
-    plan, now = echo_plan(engine, timestamp=timestamp)
+    sections = ("one-off-section", "template-section") if timestamp != "present" else (None, None)
+    plan, now = echo_plan(engine, timestamp=timestamp, sections=sections)
     monkeypatch.setattr("marvin_pilot.preflight.time.time_ns", lambda: now * 1_000_000)
 
     def clock():
@@ -90,6 +94,7 @@ def test_echo_prepare_apply_and_revert_recover_both_documents(
     assert source.echoContinuation == successor.echoContinuation
     assert source.echoContinuation.sourceRevision == "1-source"
     assert source.expectedUpdatedAt == (42 if timestamp == "present" else None)
+    assert successor.after.customSectionId == sections[1]
     assert successor.after.scheduledDate == "2026-11-21"
     assert successor.after.estimatedTimeDuration == "10m"
     assert validate_plan_live(plan, client, now_ms=now).valid
@@ -111,6 +116,9 @@ def test_echo_prepare_apply_and_revert_recover_both_documents(
     assert server.documents[next_id]["done"] is False
     assert server.documents[next_id]["echoId"] == "source"
     assert server.documents[next_id]["recurringTaskId"] == "series"
+    assert server.documents[next_id].get("customSection") == sections[1]
+    assert "customSectionId" not in server.documents[next_id]
+    assert server.documents["source"].get("customSection") == sections[0]
     assert server.documents["series"]["_rev"] == "1-series"
     with pytest.raises(PlanSemanticError, match="together"):
         execute_revert(
@@ -136,6 +144,7 @@ def test_echo_prepare_apply_and_revert_recover_both_documents(
     assert reverted.receipt.status == "reverted"
     assert next_id not in server.documents
     assert server.documents["source"]["done"] is False
+    assert server.documents["source"].get("customSection") == sections[0]
     assert server.documents["series"]["_rev"] == "1-series"
 
 
@@ -171,6 +180,49 @@ def test_echo_plan_cannot_drop_or_unlink_reviewed_successor(engine):
     value["operations"].pop()
     with pytest.raises(PlanSemanticError, match="followed by"):
         parse_plan_bytes(json.dumps(value).encode())
+
+
+def test_echo_source_only_section_is_not_copied(engine):
+    plan, _ = echo_plan(engine, sections=("one-off-section", None))
+    assert "customSectionId" not in plan.operations[1].after.model_fields_set
+
+
+def test_echo_rejects_a_successor_with_a_different_section(engine):
+    plan, now = echo_plan(engine, sections=("one-off-section", "template-section"))
+    server, client = engine
+    value = json.loads(canonical_plan_bytes(plan))
+    value["operations"][1]["after"]["customSectionId"] = "other-section"
+    edited = parse_plan_bytes(json.dumps(value).encode())
+    result = validate_plan_live(edited, client, now_ms=now)
+    assert not result.valid
+    assert any(
+        "fields differ from the verified recurrence" in d.message for d in result.diagnostics
+    )
+    assert not server.batches
+
+
+def test_echo_unsupported_section_reports_the_field_without_its_value(engine):
+    plan, now = echo_plan(engine)
+    server, client = engine
+    server.documents["series"]["timeBlockSection"] = "synthetic-private-marker"
+    result = validate_plan_live(plan, client, now_ms=now, fail_fast=True)
+    assert not result.valid
+    diagnostic = result.diagnostics[0]
+    assert diagnostic.check == "echo-unsupported-fields"
+    assert "series.timeBlockSection" in diagnostic.message
+    assert "synthetic-private-marker" not in diagnostic.message
+    assert not server.batches
+
+
+@pytest.mark.parametrize("field", ["dueIn", "startIn", "endIn"])
+def test_echo_refuses_to_drop_a_relative_date_even_when_its_offset_is_zero(engine, field):
+    plan, now = echo_plan(engine)
+    server, client = engine
+    server.documents["series"][field] = 0
+    result = validate_plan_live(plan, client, now_ms=now, fail_fast=True)
+    assert not result.valid
+    assert f"series.{field}" in result.diagnostics[0].message
+    assert not server.batches
 
 
 @pytest.mark.parametrize("timestamp", ["present", "null", "missing"])
