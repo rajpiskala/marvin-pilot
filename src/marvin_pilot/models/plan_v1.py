@@ -793,11 +793,41 @@ class UpdateOperation(BaseOperation):
         )
 
 
+class DailyEchoLink(ClosedModel):
+    """Reviewed identity and calendar context shared by a completion and its successor."""
+
+    sourceId: StrictStr
+    seriesId: StrictStr
+    seriesRevision: StrictStr
+    successorId: StrictStr
+    reviewedOn: StrictStr
+    completedOn: StrictStr
+    completedAt: StrictStr
+    successorDay: StrictStr
+    timezone: StrictStr
+
+    @field_validator("sourceId", "seriesId", "seriesRevision", "successorId", "timezone")
+    @classmethod
+    def validate_echo_identifier(cls, value: str) -> str:
+        return _non_empty(value, "echo identity", maximum=500)
+
+    @field_validator("reviewedOn", "completedOn", "successorDay")
+    @classmethod
+    def validate_echo_day(cls, value: str) -> str:
+        return _iso_date(value, "echo day")
+
+    @field_validator("completedAt")
+    @classmethod
+    def validate_echo_timestamp(cls, value: str) -> str:
+        return _rfc3339_with_offset(value, "echo completedAt")
+
+
 class CreateOperation(BaseOperation):
     action: Literal["create"]
     target: NewItemTarget
     after: CreateItemFields
     completedAt: StrictStr | None = None
+    echoContinuation: DailyEchoLink | None = None
 
     @field_validator("completedAt")
     @classmethod
@@ -857,6 +887,7 @@ class CompleteOperation(BaseOperation):
     completionDay: CompletionDayTransition | None = None
     repairHistory: StrictBool = False
     expectedUpdatedAt: Annotated[StrictInt, Field(ge=0)] | None = None
+    echoContinuation: DailyEchoLink | None = None
 
     @field_validator("completedAt")
     @classmethod

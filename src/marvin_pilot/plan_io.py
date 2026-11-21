@@ -109,9 +109,69 @@ def parse_plan_bytes(raw: bytes) -> ChangePlanV1:
     return plan
 
 
+def _validate_echo_pairs(plan: ChangePlanV1) -> None:
+    pairs: set[str] = set()
+    used_ids: set[str] = set()
+    for index, operation in enumerate(plan.operations):
+        link = getattr(operation, "echoContinuation", None)
+        if link is None:
+            continue
+        if plan.expectedAccount is None:
+            raise PlanSemanticError("echo continuation requires an exactly pinned account")
+        if isinstance(operation, CreateOperation):
+            if operation.operationId not in pairs:
+                raise PlanSemanticError(
+                    "echo successor requires its immediately preceding completion"
+                )
+            continue
+        if (
+            not isinstance(operation, CompleteOperation)
+            or operation.target.type != "task"
+            or operation.target.recurrence is None
+            or operation.expectedUpdatedAt is None
+            or operation.target.id != link.sourceId
+            or operation.target.recurrence.seriesId != link.seriesId
+            or operation.target.recurrence.scheduledDate != link.completedOn
+            or operation.completedAt != link.completedAt
+            or datetime.fromisoformat(operation.completedAt.replace("Z", "+00:00"))
+            .date()
+            .isoformat()
+            != link.completedOn
+        ):
+            raise PlanSemanticError("echo completion must pin the exact source occurrence and date")
+        if len({link.sourceId, link.seriesId, link.successorId}) != 3 or (
+            {link.sourceId, link.seriesId, link.successorId} & used_ids
+        ):
+            raise PlanSemanticError("echo continuations must have disjoint targets and series")
+        used_ids.update((link.sourceId, link.seriesId, link.successorId))
+        next_operation = plan.operations[index + 1] if index + 1 < len(plan.operations) else None
+        if (
+            not isinstance(next_operation, CreateOperation)
+            or next_operation.echoContinuation != link
+            or next_operation.target.type != "task"
+            or next_operation.target.id != link.successorId
+            or next_operation.dependsOnOperations != [operation.operationId]
+            or next_operation.completedAt is not None
+            or getattr(next_operation.after, "scheduledDate", None) != link.successorDay
+        ):
+            raise PlanSemanticError(
+                "echo completion must be immediately followed by its reviewed successor create"
+            )
+        if any(
+            other.target.id in {link.sourceId, link.seriesId, link.successorId}
+            for other in plan.operations
+            if other is not operation and other is not next_operation
+        ):
+            raise PlanSemanticError(
+                "an echo plan cannot otherwise edit its source, series, or successor"
+            )
+        pairs.add(next_operation.operationId)
+
+
 def validate_plan_semantics(plan: ChangePlanV1) -> None:
     """Validate relationships that JSON Schema cannot express clearly."""
 
+    _validate_echo_pairs(plan)
     operation_ids: set[str] = set()
     prior_target_operations: dict[str, Operation] = {}
     first_target_operations: dict[str, Operation] = {}

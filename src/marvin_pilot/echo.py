@@ -1,0 +1,270 @@
+"""Read-only forecast for the simplest completion-coupled recurrence."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from typing import Any, Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from marvin_pilot.completion import completion_fields, completion_local_date
+from marvin_pilot.duration import milliseconds_to_duration
+from marvin_pilot.errors import LivePreconditionError
+from marvin_pilot.models.plan_v1 import CompleteOperation, CreateOperation, DailyEchoLink
+
+
+@dataclass(frozen=True, slots=True)
+class DailyEchoForecast:
+    action: Literal["create", "reschedule", "keep"]
+    day: date
+    existing_id: str | None = None
+
+
+def forecast_daily_echo(
+    source: dict[str, Any],
+    series: dict[str, Any],
+    open_occurrences: list[dict[str, Any]],
+    *,
+    completed_day: date,
+    today: date,
+    paused: bool,
+) -> DailyEchoForecast:
+    """Forecast an active one-day echo, without making or allowing writes."""
+    source_id = source.get("_id")
+    series_id = series.get("_id")
+    if (
+        not isinstance(source_id, str)
+        or not source_id
+        or not isinstance(series_id, str)
+        or not series_id
+        or source.get("db") != "Tasks"
+        or source.get("echo") is not True
+        or source.get("recurring") is not True
+        or source.get("recurringTaskId") != series_id
+        or source.get("done") is not False
+        or source.get("deletedAt") not in (None, "")
+        or source.get("_conflicts")
+        or series.get("db") != "RecurringTasks"
+        or series.get("recurringType") != "task"
+        or series.get("type") != "echo"
+        or series.get("deletedAt") not in (None, "")
+        or series.get("_conflicts")
+    ):
+        raise LivePreconditionError(
+            "daily echo requires an exact open occurrence and active series"
+        )
+    interval = series.get("echoDays", 1)
+    if (
+        paused
+        or type(interval) is not int
+        or interval != 1
+        or series.get("limitToWeekdays")
+        or series.get("endDate")
+    ):
+        raise LivePreconditionError(
+            "only an unpaused one-day echo without an end date is supported"
+        )
+    if source.get("day") != completed_day.isoformat() or completed_day > today:
+        raise LivePreconditionError(
+            "daily echo requires a completion date matching the current scheduled day"
+        )
+    # Native backdated completion anchors the echo to the scheduled day, then
+    # clamps the successor to the device's present local day.
+    following_day = max(today, completed_day + timedelta(days=1))
+    candidates = []
+    for occurrence in open_occurrences:
+        if occurrence.get("_id") == source_id:
+            continue
+        if (
+            occurrence.get("db") != "Tasks"
+            or occurrence.get("recurringTaskId") != series_id
+            or occurrence.get("done") is not False
+            or occurrence.get("echo") is not True
+            or occurrence.get("recurring") is not True
+            or occurrence.get("deletedAt") not in (None, "")
+            or occurrence.get("_conflicts")
+            or not isinstance(occurrence.get("_id"), str)
+            or not occurrence["_id"]
+        ):
+            raise LivePreconditionError(
+                "daily echo successor candidate is not an exact open instance"
+            )
+        candidates.append(occurrence)
+    if not candidates:
+        return DailyEchoForecast("create", following_day)
+    if len(candidates) > 1:
+        raise LivePreconditionError("more than one open echo successor; cannot choose safely")
+    candidate = candidates[0]
+    return DailyEchoForecast(
+        "keep" if candidate.get("day") == following_day.isoformat() else "reschedule",
+        following_day,
+        candidate["_id"],
+    )
+
+
+def echo_day(timezone: str, now_ms: int, completed_at: str) -> date:
+    try:
+        local = ZoneInfo(timezone)
+    except ZoneInfoNotFoundError as exc:
+        raise LivePreconditionError("echo continuation requires a valid IANA timezone") from exc
+    instant = datetime.fromisoformat(completed_at.replace("Z", "+00:00"))
+    if instant.astimezone(local).date().isoformat() != completion_local_date(completed_at):
+        raise LivePreconditionError("echo completion timestamp and timezone disagree")
+    return datetime.fromtimestamp(now_ms / 1000, local).date()
+
+
+def _simple_successor_fields(source, series, next_day: date, reader) -> dict[str, Any]:
+    """Reflect only template fields that the initial daily-echo scope can preserve."""
+    title = series.get("title")
+    if not isinstance(title, str) or not title or "$" in title:
+        raise LivePreconditionError("echo continuation cannot resolve recurring magic words")
+    unsupported_template = (
+        "subtasks",
+        "subtaskList",
+        "dueDate",
+        "startDate",
+        "endDate",
+        "isReward",
+        "rewardPoints",
+        "isStarred",
+        "isFrogged",
+        "taskSize",
+        "customSection",
+        "sectionId",
+        "dailySection",
+        "bonusSection",
+        "timeBlockSection",
+        "reminder",
+        "remindAt",
+    )
+    unsupported_source = (
+        "subtasks",
+        "reviewDate",
+        "customSection",
+        "sectionId",
+        "dailySection",
+        "bonusSection",
+        "timeBlockSection",
+        "reminder",
+        "remindAt",
+        "calId",
+        "calURL",
+        "times",
+        "duration",
+        "dependsOn",
+        "savedItemId",
+        "pinId",
+        "attachments",
+        "workedOnAt",
+    )
+    if any(series.get(key) for key in unsupported_template) or any(
+        source.get(key) for key in unsupported_source
+    ):
+        raise LivePreconditionError(
+            "echo continuation cannot preserve this instance's extra features"
+        )
+    if "(copy this note)" in (source.get("note") or ""):
+        raise LivePreconditionError("echo continuation cannot preserve special note-copy behavior")
+    fields: dict[str, Any] = {"title": title, "scheduledDate": next_day.isoformat()}
+    parent = source.get("parentId")
+    if parent not in (None, "", "root", "unassigned"):
+        fields["parent"] = {"id": parent}
+    elif parent == "root":
+        raise LivePreconditionError("echo continuation requires a normalized task parent")
+    if series.get("note"):
+        fields["note"] = series["note"]
+    labels = series.get("labelIds") or []
+    active = source.get("labelIds") or []
+    if labels or active:
+        metadata = {label["_id"]: label for label in reader.get_labels() if "_id" in label}
+        for identifier in {*labels, *active}:
+            if identifier not in metadata or metadata[identifier].get("groupId"):
+                raise LivePreconditionError("echo continuation cannot verify ungrouped labels")
+        if labels:
+            fields["labels"] = [{"id": identifier} for identifier in labels]
+    estimate = series.get("timeEstimate") or source.get("timeEstimate") or 0
+    if estimate:
+        try:
+            fields["estimatedTimeDuration"] = milliseconds_to_duration(estimate)
+        except ValueError as exc:
+            raise LivePreconditionError("echo successor estimate is not representable") from exc
+    return fields
+
+
+def _echo_context(reader, source_id: str, series_id: str):
+    get_context = getattr(reader, "get_echo_context", None)
+    if not callable(get_context):
+        raise LivePreconditionError("echo continuation requires the experimental DB engine")
+    source, series, siblings, paused = get_context(source_id, series_id)
+    if source is None or series is None or not series.get("_rev"):
+        raise LivePreconditionError("echo occurrence or recurrence revision could not be verified")
+    return source, series, siblings, paused
+
+
+def prepare_echo_link(operation, reader, *, now_ms: int, timezone: str, successor_id: str):
+    recurrence = operation.target.recurrence
+    if recurrence is None:
+        raise LivePreconditionError("echo continuation requires an explicitly resolved occurrence")
+    source, series, siblings, paused = _echo_context(
+        reader, operation.target.id, recurrence.seriesId
+    )
+    if (
+        series.get("title") != recurrence.seriesTitle
+        or source.get("title") != operation.target.title
+    ):
+        raise LivePreconditionError("echo occurrence or recurrence title changed")
+    today = echo_day(timezone, now_ms, operation.completedAt)
+    completed = date.fromisoformat(completion_local_date(operation.completedAt))
+    forecast = forecast_daily_echo(
+        source, series, siblings, completed_day=completed, today=today, paused=paused
+    )
+    if forecast.action != "create":
+        raise LivePreconditionError(
+            "echo series already has a successor; moving it is not supported"
+        )
+    link = DailyEchoLink(
+        sourceId=operation.target.id,
+        seriesId=recurrence.seriesId,
+        seriesRevision=series["_rev"],
+        successorId=successor_id,
+        reviewedOn=today.isoformat(),
+        completedOn=completed.isoformat(),
+        completedAt=operation.completedAt,
+        successorDay=forecast.day.isoformat(),
+        timezone=timezone,
+    )
+    return link, _simple_successor_fields(source, series, forecast.day, reader)
+
+
+def verify_echo_operation(
+    operation: CompleteOperation | CreateOperation, reader, *, now_ms: int, applying: bool = False
+) -> None:
+    link = operation.echoContinuation
+    if link is None:
+        return
+    source, series, siblings, paused = _echo_context(reader, link.sourceId, link.seriesId)
+    if series["_rev"] != link.seriesRevision:
+        raise LivePreconditionError("echo recurrence changed after review")
+    today = echo_day(link.timezone, now_ms, link.completedAt)
+    if today.isoformat() != link.reviewedOn:
+        raise LivePreconditionError("echo plan crossed a local day boundary; prepare it again")
+    completed = date.fromisoformat(link.completedOn)
+    if isinstance(operation, CreateOperation) and applying:
+        if (
+            source.get("done") is not True
+            or source.get("day") != link.completedOn
+            or source.get("doneAt") != completion_fields(link.completedAt)["doneAt"]
+        ):
+            raise LivePreconditionError("echo predecessor has not been completed as reviewed")
+        source = {**source, "done": False}
+    forecast = forecast_daily_echo(
+        source, series, siblings, completed_day=completed, today=today, paused=paused
+    )
+    if forecast.action != "create" or forecast.day.isoformat() != link.successorDay:
+        raise LivePreconditionError("echo successor state changed; prepare and review again")
+    expected = _simple_successor_fields(source, series, forecast.day, reader)
+    if (
+        isinstance(operation, CreateOperation)
+        and operation.after.model_dump(mode="json", exclude_unset=True) != expected
+    ):
+        raise LivePreconditionError("echo successor fields differ from the verified recurrence")

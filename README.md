@@ -144,6 +144,8 @@ An opt-in [experimental database engine](https://github.com/rajpiskala/marvin-pi
 reads and independent task and simple project edits. It requires separately stored, powerful database
 credentials and the global `--experimental-use-db` flag. Normal API mode stays the default;
 the same approval, impact limits, validation, and recovery receipts still apply.
+It also supports [reviewed one-day echo completion](https://github.com/rajpiskala/marvin-pilot/blob/main/docs/reference.md#experimental-one-day-echo-completion):
+Pilot previews both the historical completion and the next occurrence before writing either.
 
 ## 🛡️ Safety at a glance
 

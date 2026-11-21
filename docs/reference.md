@@ -887,7 +887,7 @@ An operation aimed at one generated occurrence remains `target.type: "task"` and
 }
 ```
 
-Live preflight verifies the occurrence and its current series before allowing an update, completion, or Trash of one generated task. It rejects an occurrence without this declaration. Completion-coupled `echo` tasks remain blocked.
+Live preflight verifies all four facts against both the occurrence and its current series before allowing an update, completion, or Trash. It rejects a generated recurring task when this declaration is missing, preventing a plan from accidentally treating one occurrence as an ordinary task or an entire series.
 
 To rename one **open generated project**, use the same occurrence reference with
 `target.type: "project"`, the exact current `expectedUpdatedAt`, and only `title` in
@@ -897,6 +897,23 @@ This also works for projects that repeat after completion (echo). The operation 
 receipt-based revert only edit the title and standard edit timestamps. Child items, the template,
 and other occurrences are untouched. Scheduling, moving, ordering, completing, deleting, and
 editing the project series are not supported through this operation.
+
+
+### Experimental one-day echo completion
+
+An echo recurrence advances when its current instance is completed. Pilot does not silently
+complete only the source. To opt in to a reviewed continuation, use the experimental database
+engine and put `"echoTimezone": "America/Los_Angeles"` (or the actual IANA zone) on that compact
+draft's `complete` operation. Supply the exact occurrence ID and a `completedAt` for its
+current scheduled date. `prepare --live` emits an explicitly linked completion and successor
+create. Review the date and both operations before applying with the same engine.
+
+The first version supports only an unpaused one-day series without an existing successor,
+weekday/end-date restrictions, or unsupported coupled fields. It does not support echo Trash,
+history-only completion, or unattended apply. It rechecks the live series and successor state
+before each write. Re-prepare if the plan crosses a local day boundary. A fully applied pair
+can be reverted together from its receipt, with the successor removed first; do not blindly
+retry after a partial apply.
 
 Deleting an explicit generated occurrence tombstones that exact task document. Pilot deliberately does not edit the series template's `deletedDates`: the explicit occurrence ID is already deletion-protected by its CouchDB tombstone, while changing the template can suppress a different retained occurrence when an old task has rolled forward to today's `day`. Deleting an entire series removes only its recurrence-template document; already-generated task occurrences remain separate documents unless the plan explicitly includes them.
 

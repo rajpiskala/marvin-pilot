@@ -389,6 +389,21 @@ class DatabaseMarvinClient:
     def get_labels(self):
         return self.api.get_labels()
 
+    def get_echo_context(self, source_id, series_id):
+        """Fresh reads of the exact occurrence, recurrence, and native pause settings."""
+        pause_ids = ("rtAllPaused", f"rtPaused.{series_id}")
+        documents = self.get_documents([source_id, series_id, *pause_ids])
+        paused = False
+        for identifier in pause_ids:
+            setting = documents[identifier]
+            if setting is not None:
+                if setting.get("db") != "ProfileItems" or setting.get("_conflicts"):
+                    raise LivePreconditionError("cannot verify echo recurrence pause settings")
+                paused |= bool(setting.get("val"))
+        siblings = self.database.find({"db": "Tasks", "recurringTaskId": series_id, "done": False})
+        siblings = [item for item in siblings if item.get("deletedAt") in (None, "")]
+        return documents[source_id], documents[series_id], siblings, paused
+
     def get_today_items(self, day):
         self._require_account()
         listed = self.api.get_today_items(day)
@@ -419,14 +434,16 @@ class DatabaseMarvinClient:
         # An active/recreated ID still conflicts, so no live document is overwritten.
         return project_compiled_mutation(current, compiled)
 
-    def _single_mutation(self, compiled):
+    def _single_mutation(self, compiled, *, reviewed_echo_inverse=False):
         # Use exactly the revision the caller checked, not a newer revision fetched
         # here. CouchDB CAS must reject a race rather than silently adopting it.
         if compiled.target_id not in self._last_reads:
             raise LivePreconditionError("database mutation requires a checked target read")
         current = deepcopy(self._last_reads[compiled.target_id])
         identity = current or compiled.payload
-        if identity.get("recurring") is True or identity.get("db") == "RecurringTasks":
+        if not reviewed_echo_inverse and (
+            identity.get("recurring") is True or identity.get("db") == "RecurringTasks"
+        ):
             from marvin_pilot.executor import _send_mutation
 
             # Recurrence writes deliberately retain the tested API semantics.
@@ -455,6 +472,20 @@ class DatabaseMarvinClient:
         if revision != result[compiled.target_id]["rev"]:
             raise AmbiguousMutationError("database target changed after this write")
         return document
+
+    def send_reviewed_echo_inverse(self, compiled):
+        current = self._last_reads.get(compiled.target_id)
+        if (
+            current is None
+            or current.get("echo") is not True
+            or compiled.endpoint
+            not in {
+                "doc/update",
+                "doc/delete",
+            }
+        ):
+            raise LivePreconditionError("echo inverse requires a fresh exact echo target")
+        return self._single_mutation(compiled, reviewed_echo_inverse=True)
 
     def create_doc(self, document):
         return self._single_mutation(

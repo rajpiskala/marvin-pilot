@@ -29,6 +29,8 @@ _PROJECT_BATCH_EDIT_FIELDS = frozenset({"title", "scheduledDate"})
 
 def database_eligible(checked):
     # Keep recurrence side effects on the existing API path until native parity is proven.
+    if getattr(checked.operation, "echoContinuation", None) is not None:
+        return True
     return (
         checked.operation.target.type != "recurringTask"
         and getattr(checked.operation.target, "recurrence", None) is None
