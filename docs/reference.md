@@ -545,16 +545,26 @@ it returns documents whose stored day equals DATE and explicitly does not claim 
 
 ## Visual review
 
-`marvin-pilot visualize` opens a credential-free local browser view of the proposed changes.
-Reopening the same file and options while its visualizer is still running reuses the existing
-loopback server. File-backed views watch the plan, dependency/context plans, backup, and receipt;
-valid edits refresh the page without resetting the selected mode, filters, expansion, or scroll.
-An invalid edit leaves the last good view visible with an error and disables browser apply.
-Startup timing is broken out by discovery, parsing, context, and projection/server bind.
+`marvin-pilot visualize PLAN` writes a self-contained read-only HTML snapshot, opens it, and
+returns the terminal. The diff, hierarchy, filters, and comparison controls work offline. No
+server is started. The same works for stdin, plan-set manifests and receipt-backed reviews.
+The snapshot is a local copy of the rendered plan, so keep it private. It doesn't change when
+the input does; rerun the command to preview a new revision.
 
 ```console
 marvin-pilot visualize plan.json
+marvin-pilot visualize plan.json --output preview.html --no-open
 ```
+
+Without `--output`, Pilot writes the snapshot to its local user cache. Explicit output must be a
+new `.html` file in an existing directory. `--no-open` prints the file URL without opening a tab.
+Each distinct snapshot stays in the cache until removed; identical previews reuse the same path.
+You can delete a saved HTML copy using its printed path without changing the source plan or receipt.
+
+Use `--edit` to reopen a file-backed plan with title and subtask autosave, or `--serve` for the
+live read-only view that watches the source plan and its related files. Running `visualize` with
+no input also starts the local server so the browser can validate an uploaded plan. Server modes
+reuse a matching running session. They otherwise keep running until stopped with Ctrl+C.
 
 For a single file-backed plan with `expectedAccount.userId` and `expectedAccount.email`, a human
 may explicitly enable **Apply this reviewed plan**:
@@ -571,11 +581,9 @@ review or preflight invalidates approval; reload and review the new version. Bro
 stdin, plan sets, and receipt-backed historical views cannot be applied from the visualizer.
 Without `--allow-apply`, visual review never loads a Marvin credential or calls its API.
 
-The local HTTP server is intentional. A self-contained `file://` HTML snapshot could present a
-one-time view, but browser file-origin rules prevent reliable fetches of adjacent input data, and
-static HTML cannot watch source files or safely bind a reviewed artifact to live preflight and
-receipt-backed apply. The server listens only on `127.0.0.1`; mutation endpoints additionally
-require the session URL, exact same Origin, and a per-session CSRF header. The CLI apply workflow
+The local server listens only on `127.0.0.1`; mutation endpoints additionally require the session
+URL, exact same Origin, and a per-session CSRF header. Changing the source invalidates any
+pending browser apply approval. Standalone HTML has no edit or apply controls. The CLI apply workflow
 remains available independently.
 
 If an AI-authored plan contains parent IDs but omits the optional typed display paths, supply a

@@ -26,11 +26,11 @@ from marvin_pilot.text_review import build_text_review, text_choices
 from marvin_pilot.text_review_store import TextReviewStore, review_lock
 from marvin_pilot.visualizer import build_plan_view
 from marvin_pilot.visualizer_hierarchy import HierarchyContext
+from marvin_pilot.visualizer_runtime import EXISTING_SUBTASK_MODES, read_subtasks_preference
 
 LOOPBACK_HOST = "127.0.0.1"
 MAX_FILENAME_LENGTH = 255
 ASSET_PACKAGE = "marvin_pilot.visualizer_assets"
-EXISTING_SUBTASK_MODES = ("expanded", "collapsed")
 SECURITY_HEADERS = {
     "Cache-Control": "no-store",
     "Content-Security-Policy": (
@@ -188,17 +188,7 @@ class VisualizerServer:
     def _existing_subtasks_mode(self) -> str:
         if self._preferences_path is None:
             return self._existing_subtasks
-        try:
-            with self._preferences_path.open("rb") as stream:
-                preferences = json.loads(stream.read(4096))
-        except (OSError, ValueError, RecursionError):
-            return "expanded"
-        if (
-            isinstance(preferences, dict)
-            and preferences.get("existing_subtasks") in EXISTING_SUBTASK_MODES
-        ):
-            return preferences["existing_subtasks"]
-        return "expanded"
+        return read_subtasks_preference(self._preferences_path)
 
     def _save_existing_subtasks_mode(self, mode: str) -> None:
         with self._lock:
