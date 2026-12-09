@@ -881,7 +881,16 @@ An operation aimed at one generated occurrence remains `target.type: "task"` and
 }
 ```
 
-Live preflight verifies all four facts against both the occurrence and its current series before allowing an update, completion, or Trash. It rejects a generated recurring task when this declaration is missing, preventing a plan from accidentally treating one occurrence as an ordinary task or an entire series. Completion-coupled `echo` occurrences remain blocked because completing or deleting one creates the next occurrence as a side effect.
+Live preflight verifies the occurrence and its current series before allowing an update, completion, or Trash of one generated task. It rejects an occurrence without this declaration. Completion-coupled `echo` tasks remain blocked.
+
+To rename one **open generated project**, use the same occurrence reference with
+`target.type: "project"`, the exact current `expectedUpdatedAt`, and only `title` in
+`before` and `after`. The series ID must refer to a live project recurrence template;
+`scheduledDate` is the project's current Marvin `day`, not a date parsed from its title or ID.
+This also works for projects that repeat after completion (echo). The operation and its
+receipt-based revert only edit the title and standard edit timestamps. Child items, the template,
+and other occurrences are untouched. Scheduling, moving, ordering, completing, deleting, and
+editing the project series are not supported through this operation.
 
 Deleting an explicit generated occurrence tombstones that exact task document. Pilot deliberately does not edit the series template's `deletedDates`: the explicit occurrence ID is already deletion-protected by its CouchDB tombstone, while changing the template can suppress a different retained occurrence when an old task has rolled forward to today's `day`. Deleting an entire series removes only its recurrence-template document; already-generated task occurrences remain separate documents unless the plan explicitly includes them.
 

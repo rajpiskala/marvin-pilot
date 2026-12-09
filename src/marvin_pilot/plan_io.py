@@ -332,6 +332,19 @@ def validate_plan_semantics(plan: ChangePlanV1) -> None:
                     "which must be an earlier operation"
                 )
 
+        if (
+            operation.target.type == "project"
+            and getattr(operation.target, "recurrence", None) is not None
+            and not (
+                isinstance(operation, UpdateOperation) and operation.is_project_occurrence_rename
+            )
+        ):
+            raise PlanSemanticError(
+                f"operation {operation.operationId!r} on a recurring project occurrence requires "
+                "a title-only update with matching before.title and target.title, a new title, "
+                "and an exact expectedUpdatedAt lock"
+            )
+
         if isinstance(operation, UpdateOperation):
             before_keys = operation.before.model_fields_set
             after_keys = operation.after.model_fields_set

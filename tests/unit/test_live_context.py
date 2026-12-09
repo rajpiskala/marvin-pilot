@@ -64,6 +64,7 @@ def test_today_context_uses_authoritative_endpoint_and_classifies_rollover() -> 
         "Project",
     ]
     assert context["items"][0]["recurrence"]["seriesTitle"] == "Series"
+    assert context["items"][0]["recurrence"]["scheduledDate"] == "2026-09-03"
 
 
 class SearchReader:
