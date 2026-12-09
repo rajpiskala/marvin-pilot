@@ -564,18 +564,24 @@ def test_ambiguous_batch_with_a_later_human_edit_remains_unknown(engine, tmp_pat
     assert len(server.batches) == 1
 
 
-def test_explicit_occurrence_write_uses_api_compatibility_with_database_readback(engine, tmp_path):
+@pytest.mark.parametrize("kind", ["task", "project"])
+def test_explicit_occurrence_write_uses_api_compatibility_with_database_readback(
+    engine, tmp_path, kind
+):
     server, client = engine
     server.documents["series"] = {
         "_id": "series",
         "_rev": "1-a",
         "db": "RecurringTasks",
-        "recurringType": "task",
+        "recurringType": kind,
         "title": "Synthetic series",
-        "type": "daily",
+        "type": "echo" if kind == "project" else "daily",
         "repeatStart": "2026-09-04",
     }
     server.documents["task-0"].update(recurring=True, recurringTaskId="series", day="2026-09-04")
+    if kind == "project":
+        server.documents["task-0"].update(db="Categories", type="project", echo=True)
+    original = deepcopy(server.documents)
     calls = []
 
     def api_update(identifier, setters):
@@ -595,7 +601,7 @@ def test_explicit_occurrence_write_uses_api_compatibility_with_database_readback
         "operationId": "complete-occurrence",
         "action": "complete",
         "target": {
-            "type": "task",
+            "type": kind,
             "id": "task-0",
             "recurrence": {
                 "scope": "occurrence",
@@ -607,9 +613,20 @@ def test_explicit_occurrence_write_uses_api_compatibility_with_database_readback
         "completedAt": "2026-09-04T12:00:00-07:00",
         "reason": "Test compatibility routing.",
     }
+    if kind == "project":
+        op["operationId"] = "rename-project-occurrence"
+        op["action"] = "update"
+        del op["completedAt"]
+        op["after"] = {"title": "Renamed project occurrence"}
     result = apply(make_plan(server, [op]), client, HistoryStore(tmp_path))
     assert calls == ["task-0"] and not server.batches
     assert result.receipt.operations[0].outcome == "applied-api-compatibility"
+    assert server.documents["series"] == original["series"]
+    assert server.documents["task-1"] == original["task-1"]
+    if kind == "project":
+        assert server.documents["task-0"]["title"] == "Renamed project occurrence"
+        assert server.documents["task-0"]["day"] == original["task-0"]["day"]
+        assert result.receipt.operations[0].desiredFields == {"title": "Renamed project occurrence"}
     assert (
         server.documents["task-1"]["done"] is not True
         if "done" in server.documents["task-1"]

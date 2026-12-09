@@ -27,6 +27,7 @@ from marvin_pilot.models.plan_v1 import (
     CompleteOperation,
     CreateOperation,
     Operation,
+    RecurringOccurrenceRef,
     TrashOperation,
     UpdateOperation,
 )
@@ -145,14 +146,19 @@ def _meaningful(value: Any) -> bool:
 
 
 def coupled_task_reasons(
-    document: dict[str, Any], *, allow_explicit_recurrence: bool = False
+    document: dict[str, Any],
+    *,
+    allow_explicit_recurrence: bool = False,
+    allow_project_occurrence_rename: bool = False,
 ) -> list[str]:
     """Return coupled behaviors that make a simple document mutation unsafe in v1."""
 
     reasons: list[str] = []
-    if _meaningful(document.get("echo")):
+    if _meaningful(document.get("echo")) and not allow_project_occurrence_rename:
         reasons.append("recurrence/echo")
-    elif _meaningful(document.get("recurring")) and not allow_explicit_recurrence:
+    elif _meaningful(document.get("recurring")) and not (
+        allow_explicit_recurrence or allow_project_occurrence_rename
+    ):
         reasons.append("recurrence")
     if _meaningful(document.get("isPinned")) or _meaningful(document.get("pinId")):
         reasons.append("pinned-task copying")
@@ -242,6 +248,9 @@ def _check_existing_preconditions(
     reasons = coupled_task_reasons(
         document,
         allow_explicit_recurrence=explicit_occurrence or operation.target.type == "recurringTask",
+        allow_project_occurrence_rename=(
+            isinstance(operation, UpdateOperation) and operation.is_project_occurrence_rename
+        ),
     )
     if reasons:
         raise LivePreconditionError(
@@ -349,6 +358,61 @@ def _check_existing_preconditions(
             )
 
 
+def project_occurrence_linked(document: dict[str, Any]) -> bool:
+    return any(_meaningful(document.get(key)) for key in ("recurring", "recurringTaskId", "echo"))
+
+
+def verify_project_occurrence(
+    operation_id: str,
+    document: dict[str, Any],
+    recurrence: RecurringOccurrenceRef,
+    reader: DocumentReader,
+    cache: dict[str, dict[str, Any] | None],
+) -> None:
+    """Validate the exact open project occurrence and its unchanged series identity."""
+
+    prefix = f"operation {operation_id!r}"
+    if (
+        document.get("db") != "Categories"
+        or document.get("type") != "project"
+        or document.get("recurring") is not True
+        or document.get("done") is True
+        or any(_meaningful(document.get(key)) for key in ("deletedAt", "_deleted", "_conflicts"))
+    ):
+        raise LivePreconditionError(f"{prefix} target is not an open recurring project occurrence")
+    for key, expected, check in (
+        ("recurringTaskId", recurrence.seriesId, "recurrence-series-id"),
+        ("day", recurrence.scheduledDate, "recurrence-date"),
+    ):
+        if document.get(key) != expected:
+            raise LivePreconditionError(
+                f"{prefix} occurrence {key} is stale: expected "
+                f"{expected!r}, found {document.get(key)!r}",
+                check=check,
+                expected=expected,
+                found=document.get(key),
+            )
+    if recurrence.seriesId not in cache:
+        cache[recurrence.seriesId] = reader.get_doc(recurrence.seriesId)
+    template = cache[recurrence.seriesId]
+    if (
+        template is None
+        or template.get("db") != "RecurringTasks"
+        or template.get("recurringType") != "project"
+        or any(_meaningful(template.get(key)) for key in ("deletedAt", "_deleted", "_conflicts"))
+        or _meaningful(document.get("echo")) != (template.get("type") == "echo")
+    ):
+        raise LivePreconditionError(f"{prefix} references a missing or incompatible project series")
+    if template.get("title") != recurrence.seriesTitle:
+        raise LivePreconditionError(
+            f"{prefix} recurrence series title is stale: expected "
+            f"{recurrence.seriesTitle!r}, found {template.get('title')!r}",
+            check="recurrence-series-title",
+            expected=recurrence.seriesTitle,
+            found=template.get("title"),
+        )
+
+
 def _verify_recurrence_identity(
     operation: Operation,
     document: dict[str, Any] | None,
@@ -357,9 +421,25 @@ def _verify_recurrence_identity(
 ) -> None:
     """Require explicit series/date identity for every generated occurrence mutation."""
 
-    if isinstance(operation, CreateOperation) or operation.target.type != "task":
+    if isinstance(operation, CreateOperation) or operation.target.type not in {"task", "project"}:
         return
     recurrence = operation.target.recurrence
+    if operation.target.type == "project":
+        if document is None:
+            return
+        if recurrence is None:
+            if project_occurrence_linked(document):
+                raise LivePreconditionError(
+                    f"operation {operation.operationId!r} targets a generated recurring project; "
+                    "only a title-only update with exact target.recurrence is supported"
+                )
+            return
+        if not isinstance(operation, UpdateOperation) or not operation.is_project_occurrence_rename:
+            raise LivePreconditionError(
+                f"operation {operation.operationId!r} is not a locked, title-only project rename"
+            )
+        verify_project_occurrence(operation.operationId, document, recurrence, reader, cache)
+        return
     is_recurring = document is not None and (
         document.get("recurring") is True or _meaningful(document.get("recurringTaskId"))
     )
@@ -1086,6 +1166,8 @@ def recheck_operation(
         raise LivePreconditionError(
             f"operation {operation.operationId!r} target disappeared after preflight"
         )
+    if operation.target.type == "project":
+        _verify_recurrence_identity(operation, current, reader, {})
     _check_existing_preconditions(operation, current)
     if strict_concurrency:
         revision = revision_snapshot(current)

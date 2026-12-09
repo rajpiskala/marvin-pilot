@@ -2868,16 +2868,19 @@ Recurrence targets and fields:
     and an explicit after.cadence. Series updates may use title, parent, labels,
     estimatedTimeDuration, note, ordered subtasks {{id,title}}, starPriority, frogSize,
     dueInDays, and cadence. JSON null clears every supported series field except cadence.
-  - One generated occurrence remains target.type "task" and must add:
+  - A generated occurrence keeps its target.type ("task" or "project") and must add:
       "recurrence": {{"scope":"occurrence","seriesId":"...","seriesTitle":"...",
                        "scheduledDate":"YYYY-MM-DD"}}
     Preflight verifies recurring=true, recurringTaskId, the current occurrence day, and the live
-    RecurringTasks template before allowing update, complete, or Trash.
+    RecurringTasks template. For tasks, this supports update, complete, and Trash.
+  - For an open generated project (including echo), use a title-only update with exact
+    expectedUpdatedAt and matching target.title and before.title. No scheduling, moves, ordering,
+    completion, deletion, or project-series edits are supported.
   - A series edit changes the template used for future generation. Already-generated occurrences
     are separate Tasks; include an explicit operation for each one that must also change.
   - Series subtasks compile to Marvin's ordered subtaskList and are copied into newly generated
     occurrences. Generated occurrences use normal ordered task subtasks.
-  - Individual echo/repeat-after-completion occurrences remain blocked because completing or
+  - Individual echo/repeat-after-completion tasks remain blocked because completing or
     deleting one generates another task. Echo series templates can still be reviewed explicitly.
 
 Cadence forms (every form requires startDate and accepts endDate: YYYY-MM-DD or null):

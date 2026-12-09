@@ -104,6 +104,8 @@ class DraftCreateOperation(DraftBaseOperation):
     def validate_create_identity(self) -> DraftCreateOperation:
         if self.target.title is not None:
             raise ValueError("create target.title is not accepted; after.title is authoritative")
+        if self.target.recurrence is not None:
+            raise ValueError("create cannot target an existing recurrence occurrence")
         return self
 
 

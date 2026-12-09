@@ -4,12 +4,18 @@ import copy
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
+import pytest
+
+from marvin_pilot.errors import LivePreconditionError, PlanSemanticError
 from marvin_pilot.executor import execute_apply
 from marvin_pilot.history import HistoryStore
-from marvin_pilot.plan_io import parse_plan_bytes
-from marvin_pilot.reverter import execute_revert
+from marvin_pilot.plan_io import canonical_plan_bytes, parse_plan_bytes
+from marvin_pilot.preflight import preflight_plan, recheck_operation
+from marvin_pilot.prepare import SnapshotReader, parse_draft_bytes, prepare_draft
+from marvin_pilot.reverter import execute_revert, preflight_revert, recheck_revert_operation
 
 NOW_MS = 1_786_233_600_123
 SERIES_UPDATE = "series-update"
@@ -39,6 +45,9 @@ class InMemoryMarvin:
     def get_labels(self) -> list[dict[str, Any]]:
         return []
 
+    def check_connection(self) -> SimpleNamespace:
+        return SimpleNamespace(account_user_id="123456", account_email="pilot@example.test")
+
     def update_doc(self, item_id: str, setters: list[dict[str, Any]]) -> dict[str, bool]:
         document = self.documents[item_id]
         for setter in setters:
@@ -59,6 +68,215 @@ class InMemoryMarvin:
     def delete_doc(self, item_id: str) -> dict[str, bool]:
         self.documents.pop(item_id)
         return {"ok": True}
+
+
+PROJECT = "generated-preview-project"
+PROJECT_SERIES = "project-series"
+
+
+def project_documents(*, echo: bool = True) -> dict[str, dict[str, Any]]:
+    source = occurrence(PROJECT, "2026-08-15") | {
+        "db": "Categories",
+        "type": "project",
+        "title": "Daily review — draft",
+        "echo": echo,
+        "parentId": "root",
+        "recurringTaskId": PROJECT_SERIES,
+        "fieldUpdates": {"day": 100},
+        "note": "Preserve me",
+    }
+    return {
+        PROJECT: source,
+        PROJECT_SERIES: {
+            "_id": PROJECT_SERIES,
+            "_rev": "1-project-series",
+            "db": "RecurringTasks",
+            "recurringType": "project",
+            "type": "echo" if echo else "daily",
+            "title": "Daily review",
+        },
+        "child": {
+            "_id": "child",
+            "db": "Tasks",
+            "title": "Read the checklist",
+            "parentId": PROJECT,
+            "_rev": "1-child",
+        },
+        "other-instance": copy.deepcopy(source) | {"_id": "other-instance", "day": "2026-08-16"},
+    }
+
+
+def project_rename_draft():
+    return {
+        "draftVersion": 1,
+        "expectedAccount": {"userId": "123456", "email": "pilot@example.test"},
+        "summary": "Rename one generated project.",
+        "operations": [
+            {
+                "operationId": "rename-project-occurrence",
+                "action": "update",
+                "target": {
+                    "type": "project",
+                    "id": PROJECT,
+                    "recurrence": recurrence_ref(PROJECT_SERIES, "Daily review", "2026-08-15"),
+                },
+                "after": {"title": "Daily review — August 15"},
+                "reason": "Preserve the series and rename only this copy.",
+            }
+        ],
+    }
+
+
+def prepare_project(documents, draft=None):
+    draft = project_rename_draft() if draft is None else draft
+    return prepare_draft(
+        parse_draft_bytes(json.dumps(draft).encode()),
+        SnapshotReader(list(documents.values())),
+        now_ms=NOW_MS,
+    )
+
+
+@pytest.mark.parametrize("echo", [False, True])
+def test_project_occurrence_rename_apply_and_revert_only_touch_title(tmp_path, echo):
+    original = project_documents(echo=echo)
+    plan = prepare_project(original)
+    operation = plan.operations[0]
+    assert operation.expectedUpdatedAt == 100
+    assert operation.before.title == original[PROJECT]["title"]
+    client = InMemoryMarvin(original)
+    history = HistoryStore(tmp_path)
+    applied = execute_apply(
+        plan,
+        canonical_plan_bytes(plan),
+        client=client,
+        history=history,
+        approve=lambda _: True,
+        now_ms=lambda: NOW_MS,
+    )
+    recorded = applied.receipt.operations[0]
+    assert recorded.recurrence.seriesId == PROJECT_SERIES
+    assert recorded.beforeFields == {"title": {"present": True, "value": operation.before.title}}
+    assert recorded.afterFields == {"title": {"present": True, "value": operation.after.title}}
+    assert [setter["key"] for setter in recorded.request.payload["setters"]] == [
+        "title",
+        "fieldUpdates.title",
+        "updatedAt",
+    ]
+    for identifier, document in original.items():
+        if identifier == PROJECT:
+            assert client.documents[identifier] == document | {
+                "title": operation.after.title,
+                "_rev": "next-update",
+                "updatedAt": NOW_MS,
+                "fieldUpdates": {"day": 100, "title": NOW_MS},
+            }
+        else:
+            assert client.documents[identifier] == document
+
+    reverted = execute_revert(
+        applied.receipt,
+        Path(applied.receipt_path),
+        [],
+        client=client,
+        history=history,
+        approve=lambda _: True,
+        now_ms=lambda: NOW_MS + 1,
+    )
+    assert reverted.receipt.status == "reverted"
+    assert client.documents == original | {
+        PROJECT: original[PROJECT]
+        | {
+            "_rev": "next-update",
+            "updatedAt": NOW_MS + 1,
+            "fieldUpdates": {"day": 100, "title": NOW_MS + 1},
+        }
+    }
+
+
+@pytest.mark.parametrize(
+    ("target", "field", "value", "message"),
+    [
+        (PROJECT, "day", "2026-08-16", "occurrence day is stale"),
+        (PROJECT, "recurringTaskId", "other-series", "occurrence recurringTaskId is stale"),
+        (PROJECT, "updatedAt", 101, "updatedAt is stale"),
+        (PROJECT, "title", "Different title", "title is stale"),
+        (PROJECT, "done", True, "not an open recurring project"),
+        (PROJECT, "type", "category", "not an open recurring project"),
+        (PROJECT, "recurring", False, "not an open recurring project"),
+        (PROJECT, "echo", False, "incompatible project series"),
+        (PROJECT, "calId", "linked-calendar", "calendar synchronization"),
+        (PROJECT_SERIES, "title", "Different series title", "recurrence series title is stale"),
+        (PROJECT_SERIES, "recurringType", "task", "incompatible project series"),
+        (PROJECT_SERIES, "deletedAt", 100, "incompatible project series"),
+        (PROJECT_SERIES, "_conflicts", ["2-other"], "incompatible project series"),
+    ],
+)
+def test_project_occurrence_preflight_refuses_drift(target, field, value, message):
+    original = project_documents()
+    plan = prepare_project(original)
+    client = InMemoryMarvin(original)
+    client.documents[target][field] = value
+    with pytest.raises(LivePreconditionError, match=message):
+        preflight_plan(plan, client, now_ms=NOW_MS)
+
+
+@pytest.mark.parametrize("write", ["note", "scheduledDate", "siblingOrder", "complete", "trash"])
+def test_explicit_project_occurrence_disallows_other_writes(write):
+    original = project_documents()
+    draft = project_rename_draft()
+    operation = draft["operations"][0]
+    if write in {"complete", "trash"}:
+        operation["action"] = write
+        del operation["after"]
+        if write == "complete":
+            operation["completedAt"] = "2026-08-15T09:30:00-07:00"
+    elif write == "siblingOrder":
+        operation[write] = {"position": "last"}
+    else:
+        operation["after"][write] = "2026-08-16" if write == "scheduledDate" else "New note"
+    with pytest.raises(PlanSemanticError, match="title-only update"):
+        prepare_project(original, draft)
+
+
+def test_project_occurrence_requires_declared_scope_and_timestamp_lock():
+    original = project_documents()
+    draft = project_rename_draft()
+    del draft["operations"][0]["target"]["recurrence"]
+    implicit_plan = prepare_project(original, draft)
+    with pytest.raises(LivePreconditionError, match="generated recurring project"):
+        preflight_plan(implicit_plan, InMemoryMarvin(original), now_ms=NOW_MS)
+
+    del original[PROJECT]["updatedAt"]
+    with pytest.raises(PlanSemanticError, match="expectedUpdatedAt"):
+        prepare_project(original)
+
+
+def test_project_occurrence_rechecks_identity_after_apply_and_revert_preflight(tmp_path):
+    original = project_documents()
+    plan = prepare_project(original)
+    client = InMemoryMarvin(original)
+    checked = preflight_plan(plan, client, now_ms=NOW_MS)
+    client.documents[PROJECT_SERIES]["title"] = "Series changed during approval"
+    with pytest.raises(LivePreconditionError, match="recurrence series title is stale"):
+        recheck_operation(checked.operations[0], client, strict_concurrency=False)
+
+    client = InMemoryMarvin(original)
+    history = HistoryStore(tmp_path)
+    applied = execute_apply(
+        plan, canonical_plan_bytes(plan), client=client, history=history, approve=lambda _: True
+    )
+    revert = preflight_revert(
+        applied.receipt,
+        Path(applied.receipt_path),
+        [],
+        client=client,
+        history=history,
+        now_ms=NOW_MS,
+        strict_concurrency=True,
+    )
+    client.documents[PROJECT]["day"] = "2026-08-16"
+    with pytest.raises(LivePreconditionError, match="occurrence day is stale"):
+        recheck_revert_operation(revert.operations[0], client, strict_concurrency=False)
 
 
 def recurrence_ref(series_id: str, title: str, date: str) -> dict[str, str]:

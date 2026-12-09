@@ -29,8 +29,13 @@ from marvin_pilot.executor import (
 )
 from marvin_pilot.field_registry import field_snapshot
 from marvin_pilot.history import HistoryStore, ReceiptHandle, rfc3339_utc
+from marvin_pilot.models.plan_v1 import RecurringOccurrenceRef
 from marvin_pilot.models.receipt_v1 import ReceiptOperationV1, ReceiptV1, RequestRecord
-from marvin_pilot.preflight import coupled_task_reasons
+from marvin_pilot.preflight import (
+    coupled_task_reasons,
+    project_occurrence_linked,
+    verify_project_occurrence,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -235,6 +240,38 @@ def _selected_source_operations(
     )
 
 
+def _verify_project_occurrence_revert(
+    source: ReceiptOperationV1,
+    document: dict[str, Any],
+    client: MutationClient,
+) -> bool:
+    """Allow inverse title patches only, using the same identity gate as apply."""
+
+    if source.targetType != "project":
+        return False
+    if source.recurrence is None:
+        if project_occurrence_linked(document):
+            raise LivePreconditionError("revert cannot change an implicit recurring project")
+        return False
+    if source.action != "update" or any(
+        set(fields) != {"title"}
+        or fields["title"].get("present") is not True
+        or not isinstance(fields["title"].get("value"), str)
+        or not fields["title"]["value"].strip()
+        for fields in (source.beforeFields, source.afterFields)
+    ):
+        raise PlanSemanticError("recurring project revert requires exact title-only snapshots")
+    recurrence = RecurringOccurrenceRef.model_validate(source.recurrence.model_dump())
+    verify_project_occurrence(source.operationId, document, recurrence, client, {})
+    reasons = coupled_task_reasons(document, allow_project_occurrence_rename=True)
+    if reasons:
+        raise LivePreconditionError(
+            f"operation {source.operationId!r} is blocked by coupled behavior: "
+            + ", ".join(reasons)
+        )
+    return True
+
+
 def preflight_revert(
     source: ReceiptV1,
     source_path: Path,
@@ -334,7 +371,10 @@ def preflight_revert(
                 f"operation {source_operation.operationId!r} target is not a live "
                 f"{source_operation.targetType} document"
             )
-        if source_operation.recurrence is not None:
+        is_project_rename = _verify_project_occurrence_revert(
+            source_operation, identity_document, client
+        )
+        if source_operation.recurrence is not None and not is_project_rename:
             recurrence = source_operation.recurrence
             expected_current_day = recurrence.scheduledDate
             applied_day = source_operation.afterFields.get("day")
@@ -370,6 +410,7 @@ def preflight_revert(
                     source_operation.recurrence is not None
                     or source_operation.targetType == "recurringTask"
                 ),
+                allow_project_occurrence_rename=is_project_rename,
             )
             if reasons:
                 raise LivePreconditionError(
@@ -438,6 +479,7 @@ def recheck_revert_operation(
         raise LivePreconditionError(
             f"operation {checked.source_operation.operationId!r} target disappeared after preflight"
         )
+    _verify_project_occurrence_revert(checked.source_operation, current, client)
     if checked.source_operation.action == "create":
         if not _created_document_matches(current, checked.source_operation.afterDocument):
             raise LivePreconditionError(
