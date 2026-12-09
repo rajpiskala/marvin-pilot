@@ -362,6 +362,21 @@ def project_occurrence_linked(document: dict[str, Any]) -> bool:
     return any(_meaningful(document.get(key)) for key in ("recurring", "recurringTaskId", "echo"))
 
 
+_PROJECT_SERIES_CADENCES = (
+    "daily",
+    "weekly",
+    "monthly",
+    "n per week",
+    "repeat",
+    "repeat week",
+    "repeat month",
+    "repeat year",
+    "echo",
+    "onOff",
+    "custom",
+)
+
+
 def verify_project_occurrence(
     operation_id: str,
     document: dict[str, Any],
@@ -372,14 +387,18 @@ def verify_project_occurrence(
     """Validate the exact open project occurrence and its unchanged series identity."""
 
     prefix = f"operation {operation_id!r}"
+    done = document.get("done")
+    echo = document.get("echo")
     if (
         document.get("db") != "Categories"
         or document.get("type") != "project"
         or document.get("recurring") is not True
-        or document.get("done") is True
+        or (done is not None and done is not False)
         or any(_meaningful(document.get(key)) for key in ("deletedAt", "_deleted", "_conflicts"))
     ):
         raise LivePreconditionError(f"{prefix} target is not an open recurring project occurrence")
+    if echo is not None and not isinstance(echo, bool):
+        raise LivePreconditionError(f"{prefix} project occurrence has an invalid echo flag")
     for key, expected, check in (
         ("recurringTaskId", recurrence.seriesId, "recurrence-series-id"),
         ("day", recurrence.scheduledDate, "recurrence-date"),
@@ -399,8 +418,9 @@ def verify_project_occurrence(
         template is None
         or template.get("db") != "RecurringTasks"
         or template.get("recurringType") != "project"
+        or template.get("type") not in _PROJECT_SERIES_CADENCES
         or any(_meaningful(template.get(key)) for key in ("deletedAt", "_deleted", "_conflicts"))
-        or _meaningful(document.get("echo")) != (template.get("type") == "echo")
+        or (echo is True) != (template.get("type") == "echo")
     ):
         raise LivePreconditionError(f"{prefix} references a missing or incompatible project series")
     if template.get("title") != recurrence.seriesTitle:

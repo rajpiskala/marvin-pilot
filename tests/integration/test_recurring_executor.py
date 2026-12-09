@@ -220,6 +220,45 @@ def test_project_occurrence_preflight_refuses_drift(target, field, value, messag
         preflight_plan(plan, client, now_ms=NOW_MS)
 
 
+@pytest.mark.parametrize(
+    ("target", "field", "value", "error"),
+    [
+        (PROJECT, "done", 1, "not an open recurring project"),
+        (PROJECT, "echo", "false", "invalid echo flag"),
+        (PROJECT_SERIES, "type", None, "incompatible project series"),
+        (PROJECT_SERIES, "type", "unknown", "incompatible project series"),
+        (PROJECT_SERIES, "type", ["daily"], "incompatible project series"),
+    ],
+)
+def test_project_occurrence_rename_and_revert_refuse_malformed_identity(
+    tmp_path, target, field, value, error
+):
+    original = project_documents(echo=target == PROJECT)
+    plan = prepare_project(original)
+    client = InMemoryMarvin(original)
+    client.documents[target][field] = value
+    with pytest.raises(LivePreconditionError, match=error):
+        preflight_plan(plan, client, now_ms=NOW_MS)
+
+    client = InMemoryMarvin(original)
+    history = HistoryStore(tmp_path)
+    applied = execute_apply(
+        plan, canonical_plan_bytes(plan), client=client, history=history, approve=lambda _: True
+    )
+    client.documents[target][field] = value
+    with pytest.raises(LivePreconditionError, match=error):
+        preflight_revert(
+            applied.receipt,
+            Path(applied.receipt_path),
+            [],
+            client=client,
+            history=history,
+            now_ms=NOW_MS,
+            strict_concurrency=True,
+        )
+    assert client.documents[PROJECT]["title"] == plan.operations[0].after.title
+
+
 @pytest.mark.parametrize("write", ["note", "scheduledDate", "siblingOrder", "complete", "trash"])
 def test_explicit_project_occurrence_disallows_other_writes(write):
     original = project_documents()
