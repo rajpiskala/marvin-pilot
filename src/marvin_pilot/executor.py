@@ -213,6 +213,12 @@ def execute_apply(
     # immediately before journaling and the first possible mutation.
     account = verify_expected_account(plan, client)
 
+    if getattr(client, "experimental_database", False):
+        from marvin_pilot.database_executor import execute_database_apply, independent_batches
+
+        # Resolve the entire schedule before opening a receipt or sending a parent.
+        batches = tuple(independent_batches(checked_plan.operations))
+
     handle = history.begin_apply(
         checked_plan,
         source_plan_bytes,
@@ -223,11 +229,10 @@ def execute_apply(
     handle.receipt.status = "applying"
     history.persist(handle)
     if getattr(client, "experimental_database", False):
-        from marvin_pilot.database_executor import execute_database_apply
-
         return execute_database_apply(
             checked_plan,
             handle,
+            batches=batches,
             client=client,
             history=history,
             wall_clock=wall_clock,
@@ -257,12 +262,21 @@ def execute_apply(
                     f"revision produced by prior same-target operation "
                     f"{checked.prior_same_target_operation_id!r}"
                 )
-            current_document = recheck_operation(
-                checked,
-                client,
-                strict_concurrency=strict_concurrency,
-                expected_revision=expected_revision,
-            )
+            consume = getattr(client, "consume_recent_absence", None)
+            if (
+                total == 1
+                and checked.compiled.endpoint == "doc/create"
+                and callable(consume)
+                and consume(checked.compiled.target_id)
+            ):
+                current_document = None
+            else:
+                current_document = recheck_operation(
+                    checked,
+                    client,
+                    strict_concurrency=strict_concurrency,
+                    expected_revision=expected_revision,
+                )
             if checked.compiled.endpoint == "doc/delete" or isinstance(
                 checked.operation, CompleteOperation
             ):

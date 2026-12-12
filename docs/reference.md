@@ -220,7 +220,7 @@ Ask your AI:
 
 For new plans, include `expectedAccount: {"userId":"…","email":"…"}` from a verified context
 or `doctor` result. Live validation checks the account before reading target documents, and apply
-checks it again immediately before any write. Bounded unattended apply requires this binding.
+checks it again after interactive approval. Unattended CLI apply can reuse the same bound client's identity for less than 60 seconds. Bounded unattended apply requires this binding.
 
 ### Stage before approval
 
@@ -281,8 +281,7 @@ a mutation endpoint. Use `--json` for stable diagnostics containing the plan ind
 target ID, check name, expected value, and live value. Progress remains on stderr, leaving stdout
 machine-readable.
 The summary reports unique documents/metadata collections checked and elapsed time. Within a plan,
-and across projected phases in a plan set, reads are cached by stable ID; apply still performs an
-uncached concurrency recheck immediately before each write.
+and across projected phases in a plan set, reads are cached by stable ID; apply still performs fresh checks before writes. Up to ten independent DB task creates share an absence check, then each insert must succeed without a revision and verify separately.
 
 For a large plan, narrow only the advisory live scan:
 
@@ -358,8 +357,8 @@ Get-Content plans/small-change.json -Raw | marvin-pilot apply --unattended -
 
 Unattended apply skips only the controlling-terminal requirement and approval prompt. Schema and
 semantic validation, the general operation ceiling, full live preflight, account verification,
-strict concurrency, pending receipt creation, per-operation rechecks, mutation verification, and
-failure journaling remain mandatory.
+strict concurrency, pending receipt creation, target checks, mutation verification, and
+failure journaling remain mandatory. A single unattended API create can reuse the final preflight ID check for less than a second if no request intervened. API checks cannot eliminate the race between reading and writing.
 
 Impact counts each plan operation plus every embedded subtask involved in a task create, subtask
 update, or task Trash. For example, creating one project and four plain tasks has impact 5; creating
