@@ -17,7 +17,7 @@
   "schemas": {
     "changePlan": {
       "file": "change-plan-v1.schema.json",
-      "sha256": "111319f00b6e297772f9407314535cb24a6aae296f0b4d145ad598920e206365"
+      "sha256": "2119965a7b192a233b9090d71f561af7d11ea5618b353e20fa362ed0c18034d0"
     },
     "accountConfig": {
       "file": "account-config-v1.schema.json",

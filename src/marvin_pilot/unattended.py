@@ -59,6 +59,8 @@ def unattended_plan_blockers(plan: ChangePlanV1) -> tuple[str, ...]:
 
     blockers: list[str] = []
     for operation in plan.operations:
+        if getattr(operation, "echoContinuation", None) is not None:
+            blockers.append(f"[{operation.operationId}] echo continuation requires review")
         if operation.target.type == "recurringTask":
             blockers.append(
                 f"[{operation.operationId}] targets a recurring-task series; series changes "

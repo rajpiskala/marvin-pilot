@@ -15,6 +15,7 @@ from marvin_pilot.compiler import (
     project_compiled_mutation,
 )
 from marvin_pilot.completion import completion_local_date, usable_marvin_day
+from marvin_pilot.echo import verify_echo_operation
 from marvin_pilot.errors import LivePreconditionError
 from marvin_pilot.field_registry import (
     FIELD_SPECS,
@@ -252,6 +253,8 @@ def _check_existing_preconditions(
             isinstance(operation, UpdateOperation) and operation.is_project_occurrence_rename
         ),
     )
+    if isinstance(operation, CompleteOperation) and operation.echoContinuation is not None:
+        reasons = [reason for reason in reasons if reason != "recurrence/echo"]
     if reasons:
         raise LivePreconditionError(
             f"operation {operation.operationId!r} is blocked by coupled behavior: "
@@ -474,7 +477,8 @@ def _verify_recurrence_identity(
     if is_recurring and recurrence is None:
         raise LivePreconditionError(
             f"operation {operation.operationId!r} targets a generated recurring occurrence; "
-            "add target.recurrence with the exact series and scheduled date"
+            "add target.recurrence with the exact series and scheduled date, or use "
+            "prepare --live on a compact draft to fill that identity"
         )
     if not is_recurring and recurrence is not None:
         raise LivePreconditionError(
@@ -1022,6 +1026,8 @@ def validate_plan_live(
         try:
             target_id = operation.target.id
             prior_same_target_operation_id = processed_targets.get(target_id)
+            if isinstance(operation, (CompleteOperation, CreateOperation)):
+                verify_echo_operation(operation, reader, now_ms=now_ms)
             if target_id in failed_targets:
                 failed_operation_id = failed_targets[target_id]
                 raise LivePreconditionError(
@@ -1193,6 +1199,8 @@ def recheck_operation(
     """Repeat target checks immediately before a write and detect intervening edits."""
 
     operation = checked.operation
+    if isinstance(operation, (CompleteOperation, CreateOperation)):
+        verify_echo_operation(operation, reader, now_ms=time.time_ns() // 1_000_000, applying=True)
     series = {}
     if (
         operation.target.type == "project"
@@ -1214,7 +1222,7 @@ def recheck_operation(
     if operation.target.type == "project":
         _verify_recurrence_identity(operation, current, reader, series)
     _check_existing_preconditions(operation, current)
-    if strict_concurrency:
+    if strict_concurrency or getattr(operation, "echoContinuation", None) is not None:
         revision = revision_snapshot(current)
         checked_revision = expected_revision or checked.live_revision
         for field in ("_rev", "updatedAt"):

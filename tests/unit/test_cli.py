@@ -861,6 +861,18 @@ def test_visualize_browser_apply_opt_in_uses_live_preflight_and_executor(
     assert captured["history"] == "synthetic-history"
     assert captured["strict"] is True
     assert captured["closed"] == 2
+    FakeClient.experimental_database = True
+    profile = SimpleNamespace(server="https://db.test", database="one", username="test")
+    FakeClient.database = SimpleNamespace(credentials=profile)
+    with pytest.raises(LivePreconditionError, match="changed after browser review"):
+        captured["review_apply"](plan, path.read_bytes(), lambda: None, summary)
+    database_summary = captured["review_preflight"](plan)
+    profile.database = "two"
+    with pytest.raises(LivePreconditionError, match="changed after browser review"):
+        captured["review_apply"](plan, path.read_bytes(), lambda: None, database_summary)
+    FakeClient.experimental_database = False
+    with pytest.raises(LivePreconditionError, match="changed after browser review"):
+        captured["review_apply"](plan, path.read_bytes(), lambda: None, database_summary)
     captured["preflight_result"].warnings = (SimpleNamespace(message="New live warning"),)
     with pytest.raises(LivePreconditionError, match="changed after browser review"):
         captured["review_apply"](plan, path.read_bytes(), lambda: None, summary)

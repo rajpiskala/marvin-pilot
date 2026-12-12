@@ -57,6 +57,10 @@ Marvin context  →  AI draft  →  prepare + validate  →  review  →  apply
 1. An AI reads current work through a limited-access MCP, verified Pilot context, or a local Marvin backup.
 2. The AI writes a strict plan or compact draft. `prepare` fills verified locks and produces the exact review artifact.
 
+   For an existing recurring task, `prepare --live` also fills its exact series and
+   current scheduled date from the selected ID. Echo completion stays guarded because
+   native Marvin also creates or reschedules the next task.
+
    For finished-work capture, an ordinary task `create` may include operation-level `completedAt`
    (RFC 3339 with an explicit offset). Pilot creates the completed record in one operation.
 3. You run offline and read-only live validation, then inspect the terminal or browser preview.
@@ -137,10 +141,14 @@ The full guide covers [compact draft preparation](https://github.com/rajpiskala/
 
 Run `marvin-pilot --help`, `marvin-pilot COMMAND --help`, or read the [complete command reference](https://github.com/rajpiskala/marvin-pilot/blob/main/docs/reference.md#core-commands).
 
-An opt-in [experimental database engine](https://github.com/rajpiskala/marvin-pilot/blob/main/docs/experimental-database.md) can batch live
-reads and independent task and simple project edits. It requires separately stored, powerful database
-credentials and the global `--experimental-use-db` flag. Normal API mode stays the default;
-the same approval, impact limits, validation, and recovery receipts still apply.
+Pilot prefers the [database engine](https://github.com/rajpiskala/marvin-pilot/blob/main/docs/experimental-database.md)
+when the verified account has stored database credentials. Otherwise it uses the API.
+Use `marvin-pilot config engine api` to keep using the API, or
+`marvin-pilot --engine api apply PLAN` for one command. Both engines enforce the same
+approval policy and write recovery receipts. A database error never triggers a retry via API.
+
+The database engine also supports [reviewed one-day echo completion](https://github.com/rajpiskala/marvin-pilot/blob/main/docs/reference.md#experimental-one-day-echo-completion):
+Pilot previews both the historical completion and the next occurrence before writing either.
 
 ## 🛡️ Safety at a glance
 

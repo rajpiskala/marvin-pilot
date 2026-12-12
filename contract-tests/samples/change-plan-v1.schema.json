@@ -41,6 +41,17 @@
           ],
           "default": null
         },
+        "echoContinuation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DailyEchoLink"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "expectedUpdatedAt": {
           "anyOf": [
             {
@@ -160,6 +171,17 @@
           "anyOf": [
             {
               "$ref": "#/$defs/OperationDisplay"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "echoContinuation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DailyEchoLink"
             },
             {
               "type": "null"
@@ -778,6 +800,73 @@
         "type"
       ],
       "title": "DailyCadence",
+      "type": "object"
+    },
+    "DailyEchoLink": {
+      "additionalProperties": false,
+      "description": "Reviewed identity and calendar context shared by a completion and its successor.",
+      "properties": {
+        "completedAt": {
+          "title": "Completedat",
+          "type": "string"
+        },
+        "completedOn": {
+          "title": "Completedon",
+          "type": "string"
+        },
+        "reviewedOn": {
+          "title": "Reviewedon",
+          "type": "string"
+        },
+        "seriesId": {
+          "title": "Seriesid",
+          "type": "string"
+        },
+        "seriesRevision": {
+          "title": "Seriesrevision",
+          "type": "string"
+        },
+        "sourceId": {
+          "title": "Sourceid",
+          "type": "string"
+        },
+        "sourceRevision": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Sourcerevision"
+        },
+        "successorDay": {
+          "title": "Successorday",
+          "type": "string"
+        },
+        "successorId": {
+          "title": "Successorid",
+          "type": "string"
+        },
+        "timezone": {
+          "title": "Timezone",
+          "type": "string"
+        }
+      },
+      "required": [
+        "sourceId",
+        "seriesId",
+        "seriesRevision",
+        "successorId",
+        "reviewedOn",
+        "completedOn",
+        "completedAt",
+        "successorDay",
+        "timezone"
+      ],
+      "title": "DailyEchoLink",
       "type": "object"
     },
     "DaySectionRef": {

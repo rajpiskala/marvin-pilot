@@ -74,6 +74,7 @@ from marvin_pilot.database import (
     CouchDatabase,
     DatabaseCredentials,
     DatabaseMarvinClient,
+    DatabaseNotConfigured,
     forget_database_credentials,
     load_database_credentials,
     store_database_credentials,
@@ -246,21 +247,25 @@ def _version_callback(value: bool) -> None:
         raise typer.Exit()
 
 
-_experimental_database_requested: ContextVar[bool] = ContextVar(
-    "experimental_database", default=False
+_experimental_database_requested: ContextVar[bool | None] = ContextVar(
+    "database_override", default=None
 )
 
 
 @app.callback()
 def root(
+    engine: Annotated[
+        Literal["api", "database"] | None,
+        typer.Option(
+            "--engine",
+            help="Override the saved engine for this command only.",
+        ),
+    ] = None,
     experimental_use_db: Annotated[
         bool,
         typer.Option(
             "--experimental-use-db",
-            help=(
-                "EXPERIMENTAL: use account-bound CouchDB credentials for bulk reads/writes. "
-                "Place this global flag before the command. API remains the default."
-            ),
+            help=("Compatibility alias for --engine database. Place before the command."),
         ),
     ] = False,
     version: Annotated[
@@ -270,7 +275,11 @@ def root(
 ) -> None:
     """Safe, reviewed task and project changes for Amazing Marvin."""
 
-    _experimental_database_requested.set(experimental_use_db)
+    if experimental_use_db and engine not in (None, "database"):
+        raise typer.BadParameter("Cannot combine --experimental-use-db with another engine")
+    _experimental_database_requested.set(
+        True if experimental_use_db else {"database": True, "api": False, None: None}[engine]
+    )
 
 
 def _fail(error: MarvinPilotError) -> None:
@@ -509,7 +518,13 @@ def prepare_command(
         ),
     ] = None,
 ) -> None:
-    """Compile a strict compact draft, or safely rebase locks in a reviewed full plan."""
+    """Compile a compact draft, including exact live occurrence identity; or rebase plan locks.
+
+    With --live, task IDs resolve their current series and scheduled day, even after
+    rollover. No date is guessed from an ID. Explicit recurrence metadata stays exact
+    and is still checked. To review a one-day echo completion and its new successor
+    together, use --experimental-use-db and set echoTimezone on the draft completion.
+    """
 
     if rebase_live and not live:
         _fail(PlanSyntaxError("--rebase-live requires --live"))
@@ -950,6 +965,7 @@ def _config_summary(config: AppConfig) -> str:
         f"Config: {default_config_path()}\n"
         f"History: {effective_history_dir(config)}\n"
         f"Credential mode: {config.credential_mode}\n"
+        f"Engine: {config.engine}\n"
         f"Strict concurrency: {'on' if config.strict_concurrency else 'off'}\n"
         f"Minimum request interval: {config.minimum_request_interval_ms} ms\n"
         f"Maximum operations: {config.max_operations}\n"
@@ -973,13 +989,22 @@ def _build_client(config: AppConfig, key_file: Path | None) -> MarvinClient | Da
         timeout_seconds=float(config.request_timeout_seconds),
         minimum_request_interval_ms=config.minimum_request_interval_ms,
     )
-    if not config._experimental_use_db:
+    choice = config._experimental_use_db
+    if choice is None:
+        choice = {"database": True, "api": False, "auto": None}[config.engine]
+    if choice is False:
         return client
     try:
-        pacer = RequestPacer(max(3000, config.minimum_request_interval_ms))
-        client._pacer = pacer
         account = client.check_connection()
-        credentials = load_database_credentials(account)
+        try:
+            credentials = load_database_credentials(account)
+        except DatabaseNotConfigured:
+            if choice is None:
+                return client
+            raise
+        pacer = RequestPacer(max(3000, config.minimum_request_interval_ms))
+        pacer.last_request_started = client._pacer.last_request_started
+        client._pacer = pacer
         database = CouchDatabase(
             credentials, pacer=pacer, timeout=float(config.request_timeout_seconds)
         )
@@ -1219,7 +1244,7 @@ def doctor_command(
             check = client.check_connection()
             if getattr(client, "experimental_database", False):
                 client.check_database_connection()
-                rows.append(("ok", "Experimental DB", "Authenticated read-only database check"))
+                rows.append(("ok", "Database", "Authenticated read-only database check"))
     except MarvinPilotError as exc:
         elapsed = time.perf_counter() - started
         rows.extend(
@@ -1805,6 +1830,9 @@ def visualize_command(
 
     started = time.perf_counter()
     experimental_database = _experimental_database_requested.get()
+    if allow_apply and experimental_database is None:
+        preference = getattr(_load_config_or_fail(), "engine", "auto")
+        experimental_database = {"api": False, "database": True, "auto": None}[preference]
     snapshot = plan_path is not None and not (serve or allow_apply or edit)
     if output is not None and not snapshot:
         _fail(PlanSemanticError("--output requires an input plan in standalone snapshot mode"))
@@ -1921,6 +1949,15 @@ def visualize_command(
             raise PlanSemanticError("browser apply requires expectedAccount.userId and email")
         return config
 
+    def review_route(client) -> dict:
+        if not getattr(client, "experimental_database", False):
+            return {"engine": "api"}
+        profile = client.database.credentials
+        return {
+            "engine": "database",
+            "_route": (profile.server, profile.database, profile.username),
+        }
+
     def browser_preflight(plan: ChangePlanV1) -> dict:
         config = checked_config(plan)
         client = _build_client(config, None)
@@ -1934,6 +1971,7 @@ def visualize_command(
         finally:
             client.close()
         return {
+            **review_route(client),
             "operations": len(result.operations),
             "account": plan.expectedAccount.email,
             "warnings": [warning.message for warning in result.warnings],
@@ -1949,6 +1987,7 @@ def visualize_command(
         def approve(checked) -> bool:
             assert_unchanged()
             actual = {
+                **review_route(client),
                 "operations": len(checked.operations),
                 "account": plan.expectedAccount.email,
                 "warnings": [warning.message for warning in checked.warnings],
@@ -2968,8 +3007,11 @@ Recurrence targets and fields:
     are separate Tasks; include an explicit operation for each one that must also change.
   - Series subtasks compile to Marvin's ordered subtaskList and are copied into newly generated
     occurrences. Generated occurrences use normal ordered task subtasks.
-  - Individual echo/repeat-after-completion tasks remain blocked because completing or
-    deleting one generates another task. Echo series templates can still be reviewed explicitly.
+  - Echo occurrence deletion and ordinary completion stay blocked because they can affect the
+    next task. To prepare a reviewed one-day completion, use --experimental-use-db with
+    prepare --live and put echoTimezone (an IANA zone) and an explicit completedAt on the draft
+    completion. Pilot previews and checks the completion and new successor separately.
+    Existing successors and more complex cadences are not supported by this path.
 
 Cadence forms (every form requires startDate and accepts endDate: YYYY-MM-DD or null):
   daily         {{"type":"daily","startDate":"YYYY-MM-DD"}}
@@ -3136,6 +3178,14 @@ def config_root(ctx: typer.Context) -> None:
     except MarvinPilotError as exc:
         _fail(exc)
     typer.echo(f"Saved non-secret configuration: {path}")
+
+
+@config_app.command("engine")
+def config_engine(engine: Literal["auto", "api", "database"]) -> None:
+    """Save auto (prefer a stored DB profile), api, or database (require DB)."""
+    config = _load_config_or_fail()
+    save_config(config.model_copy(update={"engine": engine}))
+    typer.echo(f"Saved engine: {engine}")
 
 
 @config_app.command("paths")
