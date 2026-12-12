@@ -379,6 +379,7 @@ _PROJECT_SERIES_CADENCES = (
 
 def verify_project_occurrence(
     operation_id: str,
+    target_id: str,
     document: dict[str, Any],
     recurrence: RecurringOccurrenceRef,
     reader: DocumentReader,
@@ -390,7 +391,10 @@ def verify_project_occurrence(
     done = document.get("done")
     echo = document.get("echo")
     if (
-        document.get("db") != "Categories"
+        document.get("_id") != target_id
+        or document.get("archived")
+        or type(document.get("updatedAt")) is not int
+        or document.get("db") != "Categories"
         or document.get("type") != "project"
         or document.get("recurring") is not True
         or (done is not None and done is not False)
@@ -416,6 +420,8 @@ def verify_project_occurrence(
     template = cache[recurrence.seriesId]
     if (
         template is None
+        or template.get("_id") != recurrence.seriesId
+        or template.get("archived")
         or template.get("db") != "RecurringTasks"
         or template.get("recurringType") != "project"
         or template.get("type") not in _PROJECT_SERIES_CADENCES
@@ -458,7 +464,9 @@ def _verify_recurrence_identity(
             raise LivePreconditionError(
                 f"operation {operation.operationId!r} is not a locked, title-only project rename"
             )
-        verify_project_occurrence(operation.operationId, document, recurrence, reader, cache)
+        verify_project_occurrence(
+            operation.operationId, operation.target.id, document, recurrence, reader, cache
+        )
         return
     is_recurring = document is not None and (
         document.get("recurring") is True or _meaningful(document.get("recurringTaskId"))
@@ -1175,6 +1183,10 @@ def recheck_operation(
     """Repeat target checks immediately before a write and detect intervening edits."""
 
     operation = checked.operation
+    series = {}
+    if operation.target.type == "project" and operation.target.recurrence is not None:
+        series_id = operation.target.recurrence.seriesId
+        series[series_id] = reader.get_doc(series_id)
     current = reader.get_doc(operation.target.id)
     if isinstance(operation, CreateOperation):
         if current is not None:
@@ -1187,7 +1199,7 @@ def recheck_operation(
             f"operation {operation.operationId!r} target disappeared after preflight"
         )
     if operation.target.type == "project":
-        _verify_recurrence_identity(operation, current, reader, {})
+        _verify_recurrence_identity(operation, current, reader, series)
     _check_existing_preconditions(operation, current)
     if strict_concurrency:
         revision = revision_snapshot(current)

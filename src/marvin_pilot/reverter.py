@@ -244,6 +244,7 @@ def _verify_project_occurrence_revert(
     source: ReceiptOperationV1,
     document: dict[str, Any],
     client: MutationClient,
+    series: dict[str, dict[str, Any] | None] | None = None,
 ) -> bool:
     """Allow inverse title patches only, using the same identity gate as apply."""
 
@@ -262,7 +263,9 @@ def _verify_project_occurrence_revert(
     ):
         raise PlanSemanticError("recurring project revert requires exact title-only snapshots")
     recurrence = RecurringOccurrenceRef.model_validate(source.recurrence.model_dump())
-    verify_project_occurrence(source.operationId, document, recurrence, client, {})
+    verify_project_occurrence(
+        source.operationId, source.targetId, document, recurrence, client, series or {}
+    )
     reasons = coupled_task_reasons(document, allow_project_occurrence_rename=True)
     if reasons:
         raise LivePreconditionError(
@@ -467,6 +470,11 @@ def recheck_revert_operation(
     strict_concurrency: bool,
     expected_revision: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
+    series = {}
+    source = checked.source_operation
+    if source.targetType == "project" and source.recurrence is not None:
+        series_id = source.recurrence.seriesId
+        series[series_id] = client.get_doc(series_id)
     current = client.get_doc(checked.compiled.target_id)
     if checked.source_operation.action == "trash":
         if current is not None:
@@ -479,7 +487,7 @@ def recheck_revert_operation(
         raise LivePreconditionError(
             f"operation {checked.source_operation.operationId!r} target disappeared after preflight"
         )
-    _verify_project_occurrence_revert(checked.source_operation, current, client)
+    _verify_project_occurrence_revert(checked.source_operation, current, client, series)
     if checked.source_operation.action == "create":
         if not _created_document_matches(current, checked.source_operation.afterDocument):
             raise LivePreconditionError(
