@@ -1184,7 +1184,10 @@ def recheck_operation(
 
     operation = checked.operation
     series = {}
-    if operation.target.type == "project" and operation.target.recurrence is not None:
+    if (
+        operation.target.type == "project"
+        and getattr(operation.target, "recurrence", None) is not None
+    ):
         series_id = operation.target.recurrence.seriesId
         series[series_id] = reader.get_doc(series_id)
     current = reader.get_doc(operation.target.id)
