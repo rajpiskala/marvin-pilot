@@ -1,7 +1,7 @@
-# Experimental database engine
+# Database engine
 
-This opt-in engine uses Marvin's documented cloud CouchDB access. It is **experimental**,
-not a replacement for the default API engine. Back up your account and start on a test
+Pilot uses Marvin's cloud CouchDB access by default when a profile is stored for
+the verified account. Back up your account and start on a test
 account. No browser, replication process, remote index creation or database setup runs.
 
 ## Setup and use
@@ -20,9 +20,11 @@ marvin-pilot --experimental-use-db revert path/to/receipt.json
 marvin-pilot config forget-database-access
 ```
 
-The flag is global: put it **before** the command. It is not persisted. Omitting it uses
-the normal API engine, even when database credentials are stored. Offline commands do not
-need database credentials. Live failures never silently switch engines and retry writes.
+The global flag is a compatibility alias for `--engine database`. Put either before the
+command. Save a preference with `marvin-pilot config engine auto` (default), `api` or
+`database`. Auto selects the API only when the verified account has no database profile.
+**Upgrading with stored credentials?** Select `config engine api` before your first live
+command to keep API mode. Offline commands do not need credentials. Errors never switch engines.
 
 Setup verifies the API account and DB endpoint, then stores the credentials in a separate
 OS-keyring service, keyed to that account's ID/email. Password input is hidden; there is
