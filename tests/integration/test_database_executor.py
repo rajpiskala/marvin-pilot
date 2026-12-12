@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from copy import deepcopy
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -14,12 +15,427 @@ from marvin_pilot.errors import LivePreconditionError, PartialMutationError, Pla
 from marvin_pilot.executor import execute_apply
 from marvin_pilot.history import HistoryStore
 from marvin_pilot.marvin_client import RequestPacer
-from marvin_pilot.plan_io import canonical_plan_bytes
+from marvin_pilot.plan_io import canonical_plan_bytes, parse_plan_bytes
 from marvin_pilot.preflight import validate_plan_live
 from marvin_pilot.prepare import SnapshotReader, parse_draft_bytes, prepare_draft
 from marvin_pilot.reverter import execute_revert
 
 NOW = 1_788_550_400_000
+
+
+def echo_plan(engine, *, timestamp="present", sections=(None, None), labels=(None, None)):
+    server, client = engine
+    now = int(datetime(2026, 11, 21, 18, tzinfo=UTC).timestamp() * 1000)
+    server.documents["source"] = {
+        "_id": "source",
+        "_rev": "1-source",
+        "db": "Tasks",
+        "updatedAt": 42,
+        "title": "Fictional daily echo",
+        "parentId": "unassigned",
+        "day": "2026-11-20",
+        "done": False,
+        "echo": True,
+        "recurring": True,
+        "recurringTaskId": "series",
+    }
+    if timestamp == "missing":
+        server.documents["source"].pop("updatedAt")
+    elif timestamp == "null":
+        server.documents["source"]["updatedAt"] = None
+    server.documents["series"] = {
+        "_id": "series",
+        "_rev": "1-series",
+        "db": "RecurringTasks",
+        "type": "echo",
+        "echoDays": 1,
+        "recurringType": "task",
+        "title": "Fictional daily echo",
+        "timeEstimate": 600_000,
+    }
+    for id_, section in zip(("source", "series"), sections, strict=True):
+        if section is not None:
+            server.documents[id_]["customSection"] = section
+    for id_, label_ids in zip(("source", "series"), labels, strict=True):
+        if label_ids is not None:
+            server.documents[id_]["labelIds"] = label_ids
+    draft = parse_draft_bytes(
+        json.dumps(
+            {
+                "draftVersion": 1,
+                "summary": "Fictional daily echo",
+                "expectedAccount": {"userId": "123456", "email": "pilot@example.com"},
+                "operations": [
+                    {
+                        "operationId": "finish-echo",
+                        "action": "complete",
+                        "target": {"type": "task", "id": "source"},
+                        "reason": "Exercise reviewed continuation.",
+                        "completedAt": "2026-11-20T22:00:00-08:00",
+                        "echoTimezone": "America/Los_Angeles",
+                    }
+                ],
+            }
+        ).encode()
+    )
+    return prepare_draft(draft, SnapshotReader([], live=client), now_ms=now), now
+
+
+@pytest.mark.parametrize("timestamp", ["present", "null", "missing"])
+def test_echo_prepare_apply_and_revert_recover_both_documents(
+    engine, tmp_path, monkeypatch, timestamp
+):
+    server, client = engine
+    sections = ("one-off-section", "template-section") if timestamp != "present" else (None, None)
+    labels = (["one-off-label"], ["second-label", "first-label"])
+    client.api.get_labels = lambda: [
+        {"_id": "first-label", "groupId": "label-group"},
+        {"_id": "second-label"},
+    ]
+    plan, now = echo_plan(engine, timestamp=timestamp, sections=sections, labels=labels)
+    monkeypatch.setattr("marvin_pilot.preflight.time.time_ns", lambda: now * 1_000_000)
+
+    def clock():
+        return datetime.fromtimestamp(now / 1000, UTC)
+
+    source, successor = plan.operations
+    assert source.echoContinuation == successor.echoContinuation
+    assert source.echoContinuation.sourceRevision == "1-source"
+    assert source.expectedUpdatedAt == (42 if timestamp == "present" else None)
+    assert successor.after.customSectionId == sections[1]
+    assert [label.id for label in successor.after.labels] == labels[1]
+    assert successor.after.scheduledDate == "2026-11-21"
+    assert successor.after.estimatedTimeDuration == "10m"
+    assert validate_plan_live(plan, client, now_ms=now).valid
+    archive = HistoryStore(tmp_path / "history")
+    result = execute_apply(
+        plan,
+        canonical_plan_bytes(plan),
+        client=client,
+        history=archive,
+        approve=lambda _: True,
+        now_ms=lambda: now,
+        wall_clock=clock,
+    )
+    assert result.receipt.status == "applied"
+    assert [len(batch) for batch in server.batches] == [1, 1]
+    next_id = successor.target.id
+    assert server.documents["source"]["done"] is True
+    assert server.documents["source"]["day"] == "2026-11-20"
+    assert server.documents[next_id]["done"] is False
+    assert server.documents[next_id]["echoId"] == "source"
+    assert server.documents[next_id]["recurringTaskId"] == "series"
+    assert server.documents[next_id].get("customSection") == sections[1]
+    assert "customSectionId" not in server.documents[next_id]
+    assert server.documents["source"].get("customSection") == sections[0]
+    assert server.documents[next_id]["labelIds"] == labels[1]
+    assert server.documents["source"]["labelIds"] == labels[0]
+    assert server.documents["series"]["_rev"] == "1-series"
+    with pytest.raises(PlanSemanticError, match="together"):
+        execute_revert(
+            result.receipt,
+            Path(result.receipt_path),
+            ["finish-echo"],
+            client=client,
+            history=archive,
+            approve=lambda _: True,
+            now_ms=lambda: now,
+            wall_clock=clock,
+        )
+    reverted = execute_revert(
+        result.receipt,
+        Path(result.receipt_path),
+        [],
+        client=client,
+        history=archive,
+        approve=lambda _: True,
+        now_ms=lambda: now,
+        wall_clock=clock,
+    )
+    assert reverted.receipt.status == "reverted"
+    assert next_id not in server.documents
+    assert server.documents["source"]["done"] is False
+    assert server.documents["source"].get("customSection") == sections[0]
+    assert server.documents["source"]["labelIds"] == labels[0]
+    assert server.documents["series"]["_rev"] == "1-series"
+
+
+@pytest.mark.parametrize("change", ["paused", "new-successor", "stale-revision", "date"])
+def test_echo_refuses_stale_context_without_writes(engine, change):
+    server, client = engine
+    plan, now = echo_plan(engine)
+    if change == "paused":
+        server.documents["rtPaused.series"] = {
+            "_id": "rtPaused.series",
+            "_rev": "1-paused",
+            "db": "ProfileItems",
+            "val": True,
+        }
+    elif change == "new-successor":
+        server.documents["different"] = {
+            **server.documents["source"],
+            "_id": "different",
+            "day": "2026-11-21",
+        }
+    elif change == "stale-revision":
+        server.documents["series"]["_rev"] = "2-other"
+    else:
+        now += 86_400_000
+    result = validate_plan_live(plan, client, now_ms=now)
+    assert not result.valid
+    assert not server.batches
+
+
+def test_echo_plan_cannot_drop_or_unlink_reviewed_successor(engine):
+    plan, _ = echo_plan(engine)
+    value = json.loads(canonical_plan_bytes(plan))
+    value["operations"].pop()
+    with pytest.raises(PlanSemanticError, match="followed by"):
+        parse_plan_bytes(json.dumps(value).encode())
+
+
+def test_echo_source_only_section_is_not_copied(engine):
+    plan, _ = echo_plan(engine, sections=("one-off-section", None))
+    assert "customSectionId" not in plan.operations[1].after.model_fields_set
+
+
+def test_echo_rejects_a_label_removed_after_preparation(engine):
+    server, client = engine
+    client.api.get_labels = lambda: [{"_id": "known-label", "groupId": "label-group"}]
+    plan, now = echo_plan(engine, labels=(None, ["known-label"]))
+    client.api.get_labels = lambda: [{"_id": "known-label", "deletedAt": now}]
+    result = validate_plan_live(plan, client, now_ms=now, fail_fast=True)
+    assert result.diagnostics[0].check == "echo-successor-labels"
+    assert not server.batches
+
+
+def test_echo_rejects_a_successor_with_a_different_section(engine):
+    plan, now = echo_plan(engine, sections=("one-off-section", "template-section"))
+    server, client = engine
+    value = json.loads(canonical_plan_bytes(plan))
+    value["operations"][1]["after"]["customSectionId"] = "other-section"
+    edited = parse_plan_bytes(json.dumps(value).encode())
+    result = validate_plan_live(edited, client, now_ms=now)
+    assert not result.valid
+    assert any(
+        "fields differ from the verified recurrence" in d.message for d in result.diagnostics
+    )
+    assert not server.batches
+
+
+def test_echo_unsupported_section_reports_the_field_without_its_value(engine):
+    plan, now = echo_plan(engine)
+    server, client = engine
+    server.documents["series"]["timeBlockSection"] = "synthetic-private-marker"
+    result = validate_plan_live(plan, client, now_ms=now, fail_fast=True)
+    assert not result.valid
+    diagnostic = result.diagnostics[0]
+    assert diagnostic.check == "echo-unsupported-fields"
+    assert "series.timeBlockSection" in diagnostic.message
+    assert "synthetic-private-marker" not in diagnostic.message
+    assert not server.batches
+
+
+@pytest.mark.parametrize("field", ["dueIn", "startIn", "endIn"])
+def test_echo_refuses_to_drop_a_relative_date_even_when_its_offset_is_zero(engine, field):
+    plan, now = echo_plan(engine)
+    server, client = engine
+    server.documents["series"][field] = 0
+    result = validate_plan_live(plan, client, now_ms=now, fail_fast=True)
+    assert not result.valid
+    assert f"series.{field}" in result.diagnostics[0].message
+    assert not server.batches
+
+
+@pytest.mark.parametrize("timestamp", ["present", "null", "missing"])
+def test_echo_source_revision_detects_edits_without_timestamp_changes(engine, timestamp):
+    server, client = engine
+    plan, now = echo_plan(engine, timestamp=timestamp)
+    server.documents["source"].update({"_rev": "2-foreign", "note": "Edited elsewhere"})
+    result = validate_plan_live(plan, client, now_ms=now, fail_fast=True)
+    assert not result.valid
+    assert [diagnostic.check for diagnostic in result.diagnostics] == ["echo-source-revision"]
+    assert not server.batches
+
+
+def test_echo_rechecks_source_revision_after_approval(engine, tmp_path, monkeypatch):
+    server, client = engine
+    plan, now = echo_plan(engine, timestamp="missing")
+    monkeypatch.setattr("marvin_pilot.preflight.time.time_ns", lambda: now * 1_000_000)
+
+    def approve(_):
+        server.documents["source"]["_rev"] = "2-after-review"
+        return True
+
+    with pytest.raises(PartialMutationError):
+        execute_apply(
+            plan,
+            canonical_plan_bytes(plan),
+            client=client,
+            history=HistoryStore(tmp_path / "history"),
+            approve=approve,
+            now_ms=lambda: now,
+        )
+    assert server.documents["source"]["done"] is False
+    assert not server.batches
+
+
+@pytest.mark.parametrize("timestamp", ["present", "missing"])
+def test_legacy_echo_plan_still_requires_a_timestamp_when_revision_is_omitted(engine, timestamp):
+    plan, _ = echo_plan(engine, timestamp=timestamp)
+    value = json.loads(canonical_plan_bytes(plan))
+    for operation in value["operations"]:
+        operation["echoContinuation"].pop("sourceRevision")
+    raw = json.dumps(value).encode()
+    if timestamp == "missing":
+        with pytest.raises(PlanSemanticError, match="pin the exact source"):
+            parse_plan_bytes(raw)
+    else:
+        assert parse_plan_bytes(raw).operations[0].expectedUpdatedAt == 42
+
+
+def test_partial_echo_refuses_foreign_successor_and_can_undo_source_only(
+    engine,
+    tmp_path,
+    monkeypatch,
+):
+    server, client = engine
+    plan, now = echo_plan(engine)
+    monkeypatch.setattr("marvin_pilot.preflight.time.time_ns", lambda: now * 1_000_000)
+    archive = HistoryStore(tmp_path / "history")
+
+    def clock():
+        return datetime.fromtimestamp(now / 1000, UTC)
+
+    def external_echo(server):
+        server.documents["foreign"] = {
+            **server.documents["source"],
+            "_id": "foreign",
+            "_rev": "1-foreign",
+            "day": "2026-11-21",
+            "echoId": "another-client",
+            "done": False,
+        }
+        server.after_write = None
+
+    server.after_write = external_echo
+    with pytest.raises(PartialMutationError):
+        execute_apply(
+            plan,
+            canonical_plan_bytes(plan),
+            client=client,
+            history=archive,
+            approve=lambda _: True,
+            now_ms=lambda: now,
+            wall_clock=clock,
+        )
+    assert len(server.batches) == 1
+    path, receipt = next((path, archive.load(path)) for path in archive.list_paths())
+    assert receipt.status == "partial"
+    with pytest.raises(LivePreconditionError, match="successor has changed"):
+        execute_revert(
+            receipt,
+            path,
+            [],
+            client=client,
+            history=archive,
+            approve=lambda _: True,
+            now_ms=lambda: now,
+            wall_clock=clock,
+        )
+    assert server.documents["source"]["done"] is True
+    assert plan.operations[1].target.id not in server.documents
+    del server.documents["foreign"]
+    reverted = execute_revert(
+        receipt,
+        path,
+        [],
+        client=client,
+        history=archive,
+        approve=lambda _: True,
+        now_ms=lambda: now,
+        wall_clock=clock,
+    )
+    assert reverted.receipt.status == "reverted"
+    assert server.documents["source"]["done"] is False
+
+
+def test_echo_source_drift_during_successor_insert_is_not_success(engine, tmp_path, monkeypatch):
+    server, client = engine
+    plan, now = echo_plan(engine)
+    monkeypatch.setattr("marvin_pilot.preflight.time.time_ns", lambda: now * 1_000_000)
+
+    def concurrent_edit(server):
+        if len(server.batches) == 2:
+            server.documents["source"].update(_rev="3-changed", doneAt=1)
+
+    server.after_write = concurrent_edit
+    with pytest.raises(PartialMutationError):
+        execute_apply(
+            plan,
+            canonical_plan_bytes(plan),
+            client=client,
+            history=HistoryStore(tmp_path / "history"),
+            approve=lambda _: True,
+            now_ms=lambda: now,
+            wall_clock=lambda: datetime.fromtimestamp(now / 1000, UTC),
+        )
+    assert len(server.batches) == 2
+
+
+def test_completed_linked_successor_blocks_echo(engine):
+    server, client = engine
+    plan, now = echo_plan(engine)
+    server.documents["foreign"] = {
+        **server.documents["source"],
+        "_id": "foreign",
+        "echoId": "source",
+        "done": True,
+    }
+    assert not validate_plan_live(plan, client, now_ms=now).valid
+    assert not server.batches
+
+
+@pytest.mark.parametrize("drift", [True, False])
+def test_echo_undo_checks_source_and_can_resume_verified_delete(
+    engine, tmp_path, monkeypatch, drift
+):
+    server, client = engine
+    plan, now = echo_plan(engine)
+    monkeypatch.setattr("marvin_pilot.preflight.time.time_ns", lambda: now * 1_000_000)
+    archive = HistoryStore(tmp_path / "history")
+    kwargs = dict(
+        client=client,
+        history=archive,
+        now_ms=lambda: now,
+        wall_clock=lambda: datetime.fromtimestamp(now / 1000, UTC),
+    )
+    result = execute_apply(plan, canonical_plan_bytes(plan), approve=lambda _: True, **kwargs)
+    args = (result.receipt, Path(result.receipt_path))
+    original = client.send_reviewed_echo_inverse
+
+    def approve(_):
+        if drift:
+            server.documents["source"].update(_rev="3-new", doneAt=1)
+        return True
+
+    def interrupt(compiled):
+        if compiled.target_id == "source":
+            raise LivePreconditionError("interrupted")
+        return original(compiled)
+
+    monkeypatch.setattr(client, "send_reviewed_echo_inverse", interrupt)
+    with pytest.raises((PartialMutationError, LivePreconditionError)):
+        execute_revert(*args, [], approve=approve, **kwargs)
+    assert (plan.operations[1].target.id in server.documents) is drift
+    assert server.documents["source"]["done"]
+    if not drift:
+        monkeypatch.setattr(client, "send_reviewed_echo_inverse", None)
+        with pytest.raises(LivePreconditionError, match="requires the DB engine"):
+            execute_revert(*args, ["finish-echo"], approve=approve, **kwargs)
+        monkeypatch.setattr(client, "send_reviewed_echo_inverse", original)
+        execute_revert(*args, ["finish-echo"], approve=approve, **kwargs)
+        assert not server.documents["source"]["done"]
 
 
 class CouchServer:

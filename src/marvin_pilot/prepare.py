@@ -22,6 +22,7 @@ from marvin_pilot.completion import (
     usable_marvin_day,
 )
 from marvin_pilot.duration import milliseconds_to_duration
+from marvin_pilot.echo import prepare_echo_link
 from marvin_pilot.errors import LivePreconditionError, PlanSemanticError, PlanSyntaxError
 from marvin_pilot.field_registry import live_field_matches, recurring_task_field_matches
 from marvin_pilot.models.plan_v1 import (
@@ -31,6 +32,7 @@ from marvin_pilot.models.plan_v1 import (
     CompletionDayTransition,
     CreateItemFields,
     CreateOperation,
+    CreateTaskFields,
     ExistingItemTarget,
     ExistingSubtask,
     ExpectedAccount,
@@ -118,6 +120,7 @@ class DraftCompleteOperation(DraftBaseOperation):
     action: Literal["complete"]
     completedAt: StrictStr
     repairHistory: StrictBool = False
+    echoTimezone: StrictStr | None = None
 
 
 DraftOperation = Annotated[
@@ -161,6 +164,19 @@ class SnapshotReader:
         prefetch = getattr(self.live, "prefetch_operations", None)
         if callable(prefetch):
             prefetch(operations)
+
+    def get_echo_context(self, source_id: str, series_id: str):
+        context = getattr(self.live, "get_echo_context", None)
+        if not callable(context):
+            raise LivePreconditionError(
+                "echo continuation requires prepare --live with the DB engine"
+            )
+        return context(source_id, series_id)
+
+    def get_labels(self):
+        if self.live is None:
+            raise LivePreconditionError("echo labels require live verification")
+        return self.live.get_labels()
 
     def get_doc(self, item_id: str) -> dict[str, Any] | None:
         if item_id in self._live_cache:
@@ -286,6 +302,39 @@ def _document_type(document: dict[str, Any]) -> str | None:
     if document.get("db") == "RecurringTasks" and document.get("recurringType") == "task":
         return "recurringTask"
     return None
+
+
+def _occurrence_reference(document, explicit, reader: SnapshotReader):
+    """Fill exact identity only; never infer the scheduled day from an occurrence ID."""
+    if explicit is not None:
+        return explicit
+    series_id = document.get("recurringTaskId")
+    if document.get("recurring") is not True and not series_id:
+        return None
+    day = usable_marvin_day(document.get("day"))
+    if (
+        document.get("recurring") is not True
+        or not isinstance(series_id, str)
+        or not series_id
+        or day is None
+    ):
+        raise LivePreconditionError(
+            "cannot prepare recurring occurrence: "
+            "live series identity or scheduled day is incomplete"
+        )
+    series = reader.get_doc(series_id)
+    if (
+        series is None
+        or _document_type(series) != "recurringTask"
+        or not isinstance(series.get("title"), str)
+        or not series["title"].strip()
+    ):
+        raise LivePreconditionError(
+            "cannot prepare recurring occurrence: its live task series is missing or malformed"
+        )
+    return RecurringOccurrenceRef(
+        scope="occurrence", seriesId=series_id, seriesTitle=series["title"], scheduledDate=day
+    )
 
 
 def _path_for_parent(parent_id: str | None, reader: SnapshotReader) -> list[HierarchyPathNode]:
@@ -581,7 +630,11 @@ def prepare_draft(
                 type=draft_operation.target.type,
                 id=target_id,
                 title=title,
-                recurrence=draft_operation.target.recurrence,
+                recurrence=(
+                    _occurrence_reference(document, draft_operation.target.recurrence, reader)
+                    if draft_operation.target.type == "task"
+                    else draft_operation.target.recurrence
+                ),
             )
             expected_updated_at = document.get("updatedAt")
             if isinstance(expected_updated_at, bool) or not isinstance(expected_updated_at, int):
@@ -641,7 +694,36 @@ def prepare_draft(
                     **lock,
                     display=display,
                 )
-        operations.append(operation)
+        if (
+            isinstance(draft_operation, DraftCompleteOperation)
+            and draft_operation.echoTimezone is not None
+            and isinstance(operation, CompleteOperation)
+        ):
+            if operation.repairHistory:
+                raise LivePreconditionError("echo continuation cannot repair completion history")
+            successor_id = str(uuid4())
+            link, fields = prepare_echo_link(
+                operation,
+                reader,
+                now_ms=now_ms,
+                timezone=draft_operation.echoTimezone,
+                successor_id=successor_id,
+                source_revision=document.get("_rev"),
+            )
+            operation = operation.model_copy(update={"echoContinuation": link})
+            operations.append(operation)
+            successor = CreateOperation(
+                operationId=operation.operationId + "-next",
+                action="create",
+                target=NewItemTarget(type="task", id=successor_id),
+                reason="Create the reviewed next occurrence of this one-day echo.",
+                dependsOnOperations=[operation.operationId],
+                after=CreateTaskFields.model_validate(fields),
+                echoContinuation=link,
+            )
+            operations.append(successor)
+        else:
+            operations.append(operation)
         compiled = compile_operation(operation, document, now_ms)
         reader.put_projected(target_id, project_compiled_mutation(document, compiled))
         processed_targets.add(target_id)
@@ -665,6 +747,10 @@ def rebase_plan_live(
 ) -> ChangePlanV1:
     """Refresh locks and generated display metadata only when reviewed semantics did not drift."""
 
+    if any(
+        getattr(operation, "echoContinuation", None) is not None for operation in plan.operations
+    ):
+        raise PlanSemanticError("echo plans must be prepared again from their compact draft")
     verify_expected_account(plan, account_reader)
     reader.prefetch_operations(plan.operations)
     value = json.loads(canonical_plan_bytes(plan))

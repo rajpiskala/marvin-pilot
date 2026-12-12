@@ -264,6 +264,19 @@ def compile_create(operation: CreateOperation, now_ms: int) -> CompiledMutation:
     if after.get("scheduledDate") is not None:
         document["firstScheduled"] = after["scheduledDate"]
         field_updates["firstScheduled"] = now_ms
+    if operation.echoContinuation is not None:
+        link = operation.echoContinuation
+        native_echo = {
+            "recurring": True,
+            "recurringTaskId": link.seriesId,
+            "echo": True,
+            "echoId": link.sourceId,
+            "echoedAt": now_ms,
+            "doneAt": None,
+            "completedAt": None,
+        }
+        document.update(native_echo)
+        field_updates.update(dict.fromkeys(native_echo, now_ms))
     document.update(completed)
     field_updates.update(dict.fromkeys(completed, now_ms))
     document["fieldUpdates"] = field_updates

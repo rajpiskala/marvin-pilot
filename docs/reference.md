@@ -8,6 +8,12 @@ account has stored DB credentials, and the public API otherwise. Save a preferen
 `marvin-pilot --engine api …` or `marvin-pilot --engine database …`. The old
 `--experimental-use-db` flag still requires database mode. A configured DB failure stops the command.
 
+For an existing generated recurring task, a compact draft can name the exact task ID
+without repeating `target.recurrence`: `prepare --live` resolves its current series/title
+and live scheduled day. Full plans still require explicit identity. Supplied identity is
+never silently repaired; missing/malformed series or dates are errors. This does not
+enable echo completion or other coupled side effects implicitly.
+
 **Jump to:** [Setup](#quick-start) · [First plan](#your-first-plan) · [Commands](#core-commands) · [Visual review](#visual-review) · [Plans and recovery](#plans-and-recovery) · [Safety](#safety-model) · [Development](#development)
 
 Marvin Pilot is a local approval CLI for [Amazing Marvin](https://amazingmarvin.com/) that lets an AI reorganize your tasks and projects **without giving it your full-access API token**.
@@ -913,7 +919,7 @@ An operation aimed at one generated occurrence remains `target.type: "task"` and
 }
 ```
 
-Live preflight verifies the occurrence and its current series before allowing an update, completion, or Trash of one generated task. It rejects an occurrence without this declaration. Completion-coupled `echo` tasks remain blocked.
+Live preflight verifies all four facts against both the occurrence and its current series before allowing an update, completion, or Trash. It rejects a generated recurring task when this declaration is missing, preventing a plan from accidentally treating one occurrence as an ordinary task or an entire series.
 
 To rename one **open generated project**, use the same occurrence reference with
 `target.type: "project"`, the exact current `expectedUpdatedAt`, and only `title` in
@@ -925,6 +931,31 @@ and other occurrences are untouched. Scheduling, moving, ordering, completing, d
 editing the project series are not supported through this operation.
 Pilot checks the series before its final project read. The API update is not atomic:
 an edit made between that read and the write can still race the rename or undo.
+
+
+### Experimental one-day echo completion
+
+An echo recurrence advances when its current instance is completed. Pilot does not silently
+complete only the source. To opt in to a reviewed continuation, use the experimental database
+engine and put `"echoTimezone": "America/Los_Angeles"` (or the actual IANA zone) on that compact
+draft's `complete` operation. Supply the exact occurrence ID and a `completedAt` for its
+current scheduled date. `prepare --live` emits an explicitly linked completion and successor
+create. The successor takes its custom Today section and verified labels (including grouped
+labels) from the recurrence template, not overrides on the old occurrence. Review both
+operations before applying with the same engine.
+
+The first version supports only an unpaused one-day series without an existing successor,
+weekday/end-date restrictions, or unsupported coupled fields. It does not support echo Trash,
+history-only completion, or unattended apply. It pins the occurrence's database revision even
+when Marvin provides no `updatedAt`, and rechecks the live series and successor state before
+each write. Re-prepare if the plan crosses a local day boundary. A fully applied pair
+can be reverted together from its receipt, with the successor removed first; do not blindly
+retry after a partial apply. If a partial revert receipt verifies that the successor
+was removed but the original was not reopened, use `revert` on the original apply
+receipt with `--only <completion-operation-id>`. Pilot checks the prior revert,
+deletion tombstone, original revision and absence of other successors first.
+Any subsequent edit to the original, even an automated title prefix, blocks paired
+undo. Inspect the receipt and current records before planning a correction.
 
 Deleting an explicit generated occurrence tombstones that exact task document. Pilot deliberately does not edit the series template's `deletedDates`: the explicit occurrence ID is already deletion-protected by its CouchDB tombstone, while changing the template can suppress a different retained occurrence when an old task has rolled forward to today's `day`. Deleting an entire series removes only its recurrence-template document; already-generated task occurrences remain separate documents unless the plan explicitly includes them.
 
