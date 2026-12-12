@@ -45,7 +45,7 @@ your API token, remote data or local receipts. Revoke it in Marvin if the creden
 | Independent ordinary task updates, completions, deletions | `_bulk_docs` with checked `_rev`, up to 200 targets per batch, size permitting |
 | Open project title/schedule edits | Can share a batch with independent ordinary task edits and other independent simple project edits |
 | Other project/category changes | Isolated DB writes with existing hierarchy/empty-container guards |
-| Creates | Up to ten independent task creates share fresh reads and verification. One paced insert per request; projects and categories stay isolated. |
+| Creates | Up to ten independent task creates share a fresh absence check and verify individually. One paced insert per request; projects and categories stay isolated. |
 | Recurring occurrences and recurrence definitions | Existing API write path, explicitly journaled as compatibility operations |
 | Receipt audit and revert preflight | Batched DB reads |
 | Revert | Sequential conflict-checked inverse writes; ordinary documents use DB, recurrence uses API |

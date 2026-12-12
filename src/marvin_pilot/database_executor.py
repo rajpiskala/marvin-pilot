@@ -226,13 +226,25 @@ def execute_database_apply(
     total = len(checked_plan.operations)
     receipts = {r.operationId: r for r in handle.receipt.operations}
     runtime_revisions = {}
-    for batch in batches:
+
+    # Share a fresh absence check, but finish each insert's receipt before the next send.
+    def windows():
+        for group in batches:
+            if len(group) > 1 and isinstance(group[0].operation, CreateOperation):
+                for i, item in enumerate(group):
+                    yield (item,), group if i == 0 else ()
+            else:
+                yield group, group
+
+    for batch, prefetch in windows():
         sending = False
-        attempted = set()
-        grouped_creates = len(batch) > 1 and isinstance(batch[0].operation, CreateOperation)
         current_receipt = receipts[batch[0].operation.operationId]
         try:
-            client.prefetch_operations([checked.operation for checked in batch])
+            if prefetch:
+                client.prefetch_operations([checked.operation for checked in prefetch])
+                if len(prefetch) > 1 and isinstance(prefetch[0].operation, CreateOperation):
+                    for candidate in prefetch:
+                        recheck_operation(candidate, client, strict_concurrency=True)
             documents = []
             for checked in batch:
                 op = checked.operation
@@ -244,13 +256,18 @@ def execute_database_apply(
                     raise LivePreconditionError(
                         f"operation {op.operationId!r} is missing its prior runtime revision"
                     )
-                current = recheck_operation(
-                    checked,
-                    client,
-                    strict_concurrency=checked_plan.strict_concurrency,
-                    expected_revision=expected_revision
-                    if checked.prior_same_target_operation_id
-                    else None,
+                # Subsequent creates are conditional inserts with no _rev.
+                current = (
+                    None
+                    if not prefetch
+                    else recheck_operation(
+                        checked,
+                        client,
+                        strict_concurrency=checked_plan.strict_concurrency,
+                        expected_revision=expected_revision
+                        if checked.prior_same_target_operation_id
+                        else None,
+                    )
                 )
                 current_receipt.beforeDocument = deepcopy(current)
                 if database_eligible(checked):
@@ -260,28 +277,14 @@ def execute_database_apply(
             outcomes = None
             ambiguous = False
             try:
-                if grouped_creates:
-                    # Share prefetch and verification, not the creation rate budget.
-                    # Each insert has no _rev: a competing writer must conflict.
-                    outcomes = {}
-                    for checked, doc in zip(batch, documents, strict=True):
-                        identifier = doc["_id"]
-                        receipts[checked.operation.operationId].status = "sending"
-                        history.persist(handle)
-                        sending = True
-                        attempted.add(identifier)
-                        outcomes.update(client.database.write_documents([doc]))
-                        if outcomes[identifier].get("error"):
-                            break
+                for checked in batch:
+                    receipts[checked.operation.operationId].status = "sending"
+                history.persist(handle)
+                sending = True
+                if database_eligible(batch[0]):
+                    outcomes = client.database.write_documents(documents)
                 else:
-                    for checked in batch:
-                        receipts[checked.operation.operationId].status = "sending"
-                    history.persist(handle)
-                    sending = True
-                    if database_eligible(batch[0]):
-                        outcomes = client.database.write_documents(documents)
-                    else:
-                        _send_mutation(client.api, batch[0].compiled)
+                    _send_mutation(client.api, batch[0].compiled)
             except AmbiguousMutationError:
                 # Read every target before deciding which part of an uncertain batch committed.
                 ambiguous = True
@@ -295,12 +298,6 @@ def execute_database_apply(
                 document = after[op.target.id]
                 row = outcomes.get(op.target.id) if outcomes is not None else None
                 failure = None
-                if grouped_creates and op.target.id not in attempted:
-                    receipt.status = "failed"
-                    receipt.error = "not sent after an earlier create stopped"
-                    receipt.endedAt = rfc3339_utc(wall_clock())
-                    failures.append(op.operationId)
-                    continue
                 if row is not None and row.get("error"):
                     failure = "database rejected this item; refresh the plan before retrying"
                 elif not compiled_mutation_matches(document, checked.compiled):
@@ -375,10 +372,7 @@ def execute_database_apply(
                 receipt = receipts[checked.operation.operationId]
                 if receipt.status == "applied":
                     continue
-                was_sent = sending and (
-                    not grouped_creates or checked.operation.target.id in attempted
-                )
-                receipt.status = "unknown" if was_sent else "failed"
+                receipt.status = "unknown" if sending else "failed"
                 receipt.error = (
                     str(exc)
                     if isinstance(exc, LivePreconditionError)

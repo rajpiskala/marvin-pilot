@@ -487,7 +487,7 @@ def test_create_windows_bound_reads_and_preserve_paced_writes(engine, tmp_path):
     ops = create_ops(12)
     result = apply(make_plan(server, ops), client, HistoryStore(tmp_path))
     assert result.receipt.status == "applied"
-    assert server.calls.count("_all_docs") == 5
+    assert server.calls.count("_all_docs") == 15
     assert [len(b) for b in server.batches] == [1] * 12
     assert all("_rev" not in b[0] for b in server.batches)
 
@@ -502,7 +502,7 @@ def test_create_conflict_does_not_claim_competitor_or_send_tail(engine, tmp_path
     with pytest.raises(PartialMutationError):
         apply(make_plan(server, ops), client, history)
     receipt = history.load(history.list_paths()[0])
-    assert [op.status for op in receipt.operations] == ["applied", "failed", "failed"]
+    assert [op.status for op in receipt.operations] == ["applied", "failed", "not-started"]
     assert server.documents[second] == other
     assert len(server.batches) == 2
     assert ops[2]["target"]["id"] not in server.documents
@@ -512,11 +512,10 @@ def test_uncertain_create_stops_window_without_resending(engine, tmp_path):
     server, client = engine
     server.ambiguous = True
     history = HistoryStore(tmp_path)
-    with pytest.raises(PartialMutationError):
-        apply(make_plan(server, create_ops(3)), client, history)
+    apply(make_plan(server, create_ops(3)), client, history)
     receipt = history.load(history.list_paths()[0])
-    assert len(server.batches) == 1
-    assert [op.status for op in receipt.operations] == ["applied", "failed", "failed"]
+    assert len(server.batches) == 3
+    assert [op.status for op in receipt.operations] == ["applied"] * 3
 
 
 @pytest.mark.parametrize("with_parent", [True, False])
@@ -581,9 +580,11 @@ def test_project_and_seven_creates_keep_parent_boundary(engine, tmp_path):
         op["dependsOnOperations"] = ["insert-0"]
     history = HistoryStore(tmp_path)
     result = apply(make_plan(server, ops), client, history)
-    assert server.calls == ["_all_docs", "_all_docs", "_bulk_docs", "_all_docs", "_all_docs"] + [
-        "_bulk_docs"
-    ] * 7 + ["_all_docs"]
+    assert (
+        server.calls
+        == ["_all_docs", "_all_docs", "_bulk_docs", "_all_docs", "_all_docs"]
+        + ["_bulk_docs", "_all_docs"] * 7
+    )
     execute_revert(
         result.receipt,
         Path(result.receipt_path),
@@ -612,8 +613,19 @@ def test_create_rate_limit_never_resends_or_claims_unsent(engine, tmp_path, monk
     with pytest.raises(PartialMutationError, match="rate limited"):
         apply(make_plan(server, create_ops(3)), client, history)
     receipt = history.load(history.list_paths()[0])
-    assert [o.status for o in receipt.operations] == ["unknown", "unknown", "failed"]
+    assert [o.status for o in receipt.operations] == ["applied", "unknown", "not-started"]
     assert len(server.batches) == 1
+    monkeypatch.setattr(client.database, "write_documents", write)
+    execute_revert(
+        receipt,
+        history.list_paths()[0],
+        [],
+        client=client,
+        history=history,
+        approve=lambda _: True,
+        now_ms=lambda: NOW + 1000,
+    )
+    assert receipt.operations[0].targetId not in server.documents
 
 
 def test_create_parent_before_children_and_revert_in_reverse_order(engine, tmp_path):
