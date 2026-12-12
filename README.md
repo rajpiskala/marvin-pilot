@@ -75,7 +75,8 @@ pipx install marvin-pilot
 marvin-pilot --version
 ```
 
-For 1.1.0 features before they reach PyPI, install the current source checkout instead:
+Once 1.1.0 is published, you can pin it with `pipx install "marvin-pilot==1.1.0"`.
+Until then, install the current source checkout for 1.1.0 features:
 
 ```console
 git clone https://github.com/rajpiskala/marvin-pilot.git

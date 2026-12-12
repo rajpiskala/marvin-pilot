@@ -523,7 +523,7 @@ def prepare_command(
     With --live, task IDs resolve their current series and scheduled day, even after
     rollover. No date is guessed from an ID. Explicit recurrence metadata stays exact
     and is still checked. To review a one-day echo completion and its new successor
-    together, use --experimental-use-db and set echoTimezone on the draft completion.
+    together, use --engine database and set echoTimezone on the draft completion.
     """
 
     if rebase_live and not live:
