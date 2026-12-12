@@ -897,6 +897,8 @@ This also works for projects that repeat after completion (echo). The operation 
 receipt-based revert only edit the title and standard edit timestamps. Child items, the template,
 and other occurrences are untouched. Scheduling, moving, ordering, completing, deleting, and
 editing the project series are not supported through this operation.
+Pilot checks the series before its final project read. The API update is not atomic:
+an edit made between that read and the write can still race the rename or undo.
 
 
 ### Experimental one-day echo completion

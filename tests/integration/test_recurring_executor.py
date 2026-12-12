@@ -224,6 +224,13 @@ def test_project_occurrence_preflight_refuses_drift(target, field, value, messag
     ("target", "field", "value", "error"),
     [
         (PROJECT, "done", 1, "not an open recurring project"),
+        (PROJECT, "_id", "other", "not an open recurring project"),
+        (PROJECT, "_id", None, "not an open recurring project"),
+        (PROJECT, "updatedAt", True, "not an open recurring project"),
+        (PROJECT, "archived", True, "not an open recurring project"),
+        (PROJECT_SERIES, "_id", "other", "incompatible project series"),
+        (PROJECT_SERIES, "_id", None, "incompatible project series"),
+        (PROJECT_SERIES, "archived", True, "incompatible project series"),
         (PROJECT, "echo", "false", "invalid echo flag"),
         (PROJECT_SERIES, "type", None, "incompatible project series"),
         (PROJECT_SERIES, "type", "unknown", "incompatible project series"),
@@ -257,6 +264,41 @@ def test_project_occurrence_rename_and_revert_refuse_malformed_identity(
             strict_concurrency=True,
         )
     assert client.documents[PROJECT]["title"] == plan.operations[0].after.title
+
+
+@pytest.mark.parametrize("undo", [False, True])
+def test_project_changes_during_last_series_read(tmp_path, undo):
+    docs = project_documents()
+    plan = prepare_project(docs)
+    client = InMemoryMarvin(docs)
+    history = HistoryStore(tmp_path)
+    if undo:
+        result = execute_apply(
+            plan, canonical_plan_bytes(plan), client=client, history=history, approve=lambda _: True
+        )
+        op = preflight_revert(
+            result.receipt,
+            Path(result.receipt_path),
+            [],
+            client=client,
+            history=history,
+            now_ms=NOW_MS,
+            strict_concurrency=True,
+        ).operations[0]
+    else:
+        op = preflight_plan(plan, client, now_ms=NOW_MS).operations[0]
+    get = client.get_doc
+
+    def racing_get(identifier):
+        if identifier == PROJECT_SERIES:
+            client.documents[PROJECT].update(done=True, updatedAt=101)
+        return get(identifier)
+
+    client.get_doc = racing_get
+    with pytest.raises(LivePreconditionError, match="not an open recurring project"):
+        (recheck_revert_operation if undo else recheck_operation)(
+            op, client, strict_concurrency=True
+        )
 
 
 @pytest.mark.parametrize("write", ["note", "scheduledDate", "siblingOrder", "complete", "trash"])
