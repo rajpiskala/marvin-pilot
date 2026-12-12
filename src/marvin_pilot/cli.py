@@ -1943,6 +1943,15 @@ def visualize_command(
             raise PlanSemanticError("browser apply requires expectedAccount.userId and email")
         return config
 
+    def review_route(client) -> dict:
+        if not getattr(client, "experimental_database", False):
+            return {"engine": "api"}
+        profile = client.database.credentials
+        return {
+            "engine": "database",
+            "_route": (profile.server, profile.database, profile.username),
+        }
+
     def browser_preflight(plan: ChangePlanV1) -> dict:
         config = checked_config(plan)
         client = _build_client(config, None)
@@ -1956,6 +1965,7 @@ def visualize_command(
         finally:
             client.close()
         return {
+            **review_route(client),
             "operations": len(result.operations),
             "account": plan.expectedAccount.email,
             "warnings": [warning.message for warning in result.warnings],
@@ -1971,6 +1981,7 @@ def visualize_command(
         def approve(checked) -> bool:
             assert_unchanged()
             actual = {
+                **review_route(client),
                 "operations": len(checked.operations),
                 "account": plan.expectedAccount.email,
                 "warnings": [warning.message for warning in checked.warnings],

@@ -141,8 +141,8 @@ def config_as_toml(config: AppConfig) -> str:
 
     values = config.model_dump()
     lines = [
-        f"engine = {_toml_string(values['engine'])}",
         f"api_base_url = {_toml_string(values['api_base_url'])}",
+        f"engine = {_toml_string(values['engine'])}",
         f"credential_mode = {_toml_string(values['credential_mode'])}",
         f"history_dir = {_toml_string(values['history_dir'])}",
         f"key_file = {_toml_string(values['key_file'])}",
