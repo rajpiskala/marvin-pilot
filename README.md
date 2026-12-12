@@ -125,10 +125,11 @@ The full guide covers [compact draft preparation](https://github.com/rajpiskala/
 | `marvin-pilot context search "Project title" --live` | Find current categories/projects and their paths without a backup |
 | `marvin-pilot prepare INPUT …` | Compile a compact draft or safely refresh plan locks |
 | `marvin-pilot stage INPUT …` | Prepare a review artifact and report its digest, live checks, and unattended impact |
+| `marvin-pilot combine MANIFEST …` | Build one plan with consistent hierarchy from compatible phases |
 | `marvin-pilot visualize PLAN --edit` | Edit After text; autosave and sync exact-ID feedback across tabs for AI reconciliation |
 | `marvin-pilot validate PLAN [--live]` | Validate offline or collect read-only live diagnostics |
 | `marvin-pilot describe PLAN` | Render a text, Markdown, or JSON review |
-| `marvin-pilot visualize PLAN` | Open the local hierarchical before/after view |
+| `marvin-pilot visualize PLAN` | Open a standalone, interactive HTML preview and return the terminal |
 | `marvin-pilot visualize PLAN --allow-apply` | Opt in to exact-file, browser-confirmed apply after live preflight |
 | `marvin-pilot apply PLAN` | Preflight, approve, apply, verify, and write a receipt; use `--require-digest` to pin the staged artifact |
 | `marvin-pilot revert RECEIPT` | Revert all or selected operations safely |

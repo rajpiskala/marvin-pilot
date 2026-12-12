@@ -4,6 +4,10 @@ All notable changes to Marvin Pilot are documented here.
 
 ## Unreleased
 
+- Generate a standalone HTML snapshot for ordinary `visualize PLAN` runs and exit after
+  opening it. Keep the local server for `--edit`, `--allow-apply`, the file chooser, or
+  explicit live previews with `--serve`.
+
 - Add an opt-in `--experimental-use-db` engine with account-bound OS-keyring credentials,
   batched authoritative reads, per-document CAS bulk writes and receipt-backed recovery.
   Default API behavior and approval/impact limits remain unchanged. Recurrence writes

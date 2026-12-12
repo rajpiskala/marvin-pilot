@@ -46,6 +46,7 @@ from marvin_pilot.models.plan_v1 import (
     TrashOperation,
     UpdateOperation,
 )
+from marvin_pilot.plan_hierarchy import derive_plan_paths
 from marvin_pilot.plan_io import canonical_plan_bytes, ordering_authoring_hints, parse_plan_bytes
 from marvin_pilot.preflight import verify_expected_account
 
@@ -104,6 +105,8 @@ class DraftCreateOperation(DraftBaseOperation):
     def validate_create_identity(self) -> DraftCreateOperation:
         if self.target.title is not None:
             raise ValueError("create target.title is not accepted; after.title is authoritative")
+        if self.target.recurrence is not None:
+            raise ValueError("create cannot target an existing recurrence occurrence")
         return self
 
 
@@ -475,7 +478,7 @@ def _before_fields(target_type: str, after: ItemFields, document: dict[str, Any]
         elif field == "scheduledDate":
             values[field] = None if raw in {None, "", "unassigned"} else raw
         elif field == "estimatedTimeDuration":
-            if raw in {None, 0}:
+            if raw is None:
                 values[field] = None
             else:
                 try:
@@ -650,7 +653,7 @@ def prepare_draft(
         expectedAccount=draft.expectedAccount,
         operations=operations,
     )
-    return parse_plan_bytes(canonical_plan_bytes(prepared))
+    return parse_plan_bytes(canonical_plan_bytes(derive_plan_paths(prepared)))
 
 
 def rebase_plan_live(
@@ -743,7 +746,8 @@ def rebase_plan_live(
     )
     # Rebase creates a new immutable artifact and plan ID, never edits the reviewed input.
     value["planId"] = str(uuid4())
-    return parse_plan_bytes(json.dumps(value).encode("utf-8"))
+    refreshed = ChangePlanV1.model_validate(value)
+    return parse_plan_bytes(canonical_plan_bytes(derive_plan_paths(refreshed)))
 
 
 def prepared_plan_json(plan: ChangePlanV1) -> str:

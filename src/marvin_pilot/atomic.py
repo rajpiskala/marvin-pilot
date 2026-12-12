@@ -81,10 +81,11 @@ def atomic_write_bytes(path: Path, content: bytes) -> None:
                 temporary_path.unlink(missing_ok=True)
 
 
-def exclusive_write_bytes(path: Path, content: bytes) -> None:
+def exclusive_write_bytes(path: Path, content: bytes, *, private_parent: bool = True) -> None:
     """Durably create ``path`` while refusing to replace an existing file."""
 
-    ensure_private_directory(path.parent)
+    if private_parent:
+        ensure_private_directory(path.parent)
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     if hasattr(os, "O_BINARY"):
         flags |= os.O_BINARY
