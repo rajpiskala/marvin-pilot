@@ -68,11 +68,11 @@ Marvin Pilot requires **Python 3.11+**. Install the stable release from PyPI wit
 [pipx](https://pipx.pypa.io/):
 
 ```console
-pipx install "marvin-pilot==1.0.1"
+pipx install marvin-pilot
 marvin-pilot --version
 ```
 
-To install the current source checkout instead:
+If your installed version predates 1.1.0, use the source checkout for the new features:
 
 ```console
 git clone https://github.com/rajpiskala/marvin-pilot.git
