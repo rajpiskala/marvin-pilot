@@ -574,8 +574,8 @@ class ExistingItemTarget(ClosedModel):
 
     @model_validator(mode="after")
     def validate_recurrence_target(self) -> ExistingItemTarget:
-        if self.recurrence is not None and self.type != "task":
-            raise ValueError("target.recurrence is only valid for a task occurrence")
+        if self.recurrence is not None and self.type not in {"task", "project"}:
+            raise ValueError("target.recurrence is only valid for a task or project occurrence")
         return self
 
 
@@ -778,6 +778,19 @@ class UpdateOperation(BaseOperation):
     after: ItemFields
     expectedUpdatedAt: Annotated[StrictInt, Field(ge=0)] | None = None
     siblingOrder: SiblingOrder | None = None
+
+    @property
+    def is_project_occurrence_rename(self) -> bool:
+        return (
+            self.target.type == "project"
+            and self.target.recurrence is not None
+            and self.expectedUpdatedAt is not None
+            and self.siblingOrder is None
+            and self.before.model_fields_set == self.after.model_fields_set == {"title"}
+            and self.before.title == self.target.title
+            and self.after.title is not None
+            and self.after.title != self.before.title
+        )
 
 
 class CreateOperation(BaseOperation):

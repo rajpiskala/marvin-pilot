@@ -266,7 +266,7 @@ def _compact_document(document: dict[str, Any], *, depth: int) -> dict[str, Any]
         _set_if_meaningful(recurrence, "startDate", document.get("repeatStart"))
         _set_if_meaningful(recurrence, "endDate", document.get("endDate"))
         compact["recurrence"] = recurrence
-    elif item_type == "task" and document.get("recurring") is True:
+    elif item_type in {"task", "project"} and document.get("recurring") is True:
         recurrence = {"scope": "occurrence"}
         _set_if_meaningful(recurrence, "seriesId", document.get("recurringTaskId"))
         _set_if_meaningful(recurrence, "scheduledDate", document.get("day"))

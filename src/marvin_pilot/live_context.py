@@ -152,6 +152,7 @@ def build_live_today_context(reader: Any, day: date) -> dict[str, Any]:
         if recurring:
             series_id = document.get("recurringTaskId")
             item["recurrence"]["seriesId"] = series_id
+            item["recurrence"]["scheduledDate"] = scheduled
             if isinstance(series_id, str):
                 series = get(series_id)
                 if series is not None:
