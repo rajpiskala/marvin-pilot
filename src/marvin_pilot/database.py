@@ -401,7 +401,12 @@ class DatabaseMarvinClient:
                     raise LivePreconditionError("cannot verify echo recurrence pause settings")
                 paused |= bool(setting.get("val"))
         siblings = self.database.find({"db": "Tasks", "recurringTaskId": series_id, "done": False})
-        siblings = [item for item in siblings if item.get("deletedAt") in (None, "")]
+        linked = self.database.find({"db": "Tasks", "echoId": source_id})
+        unique = {}
+        for item in [*siblings, *linked]:
+            if not item.get("_id") or unique.setdefault(item["_id"], item) != item:
+                raise LivePreconditionError("inconsistent echo successor reads")
+        siblings = [item for item in unique.values() if item.get("deletedAt") in (None, "")]
         return documents[source_id], documents[series_id], siblings, paused
 
     def get_today_items(self, day):

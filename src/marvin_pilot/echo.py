@@ -209,7 +209,9 @@ def _simple_successor_fields(source, series, next_day: date, reader) -> dict[str
                 check="echo-successor-labels",
             )
         fields["labels"] = [{"id": identifier} for identifier in labels]
-    estimate = series.get("timeEstimate") or source.get("timeEstimate") or 0
+    estimate = series.get("timeEstimate")
+    if estimate is None:
+        estimate = source.get("timeEstimate") or 0
     if estimate:
         try:
             fields["estimatedTimeDuration"] = milliseconds_to_duration(estimate)

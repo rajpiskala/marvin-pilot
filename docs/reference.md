@@ -918,7 +918,10 @@ history-only completion, or unattended apply. It pins the occurrence's database 
 when Marvin provides no `updatedAt`, and rechecks the live series and successor state before
 each write. Re-prepare if the plan crosses a local day boundary. A fully applied pair
 can be reverted together from its receipt, with the successor removed first; do not blindly
-retry after a partial apply.
+retry after a partial apply. If a partial revert receipt verifies that the successor
+was removed but the original was not reopened, use `revert` on the original apply
+receipt with `--only <completion-operation-id>`. Pilot checks the prior revert,
+deletion tombstone, original revision and absence of other successors first.
 
 Deleting an explicit generated occurrence tombstones that exact task document. Pilot deliberately does not edit the series template's `deletedDates`: the explicit occurrence ID is already deletion-protected by its CouchDB tombstone, while changing the template can suppress a different retained occurrence when an old task has rolled forward to today's `day`. Deleting an entire series removes only its recurrence-template document; already-generated task occurrences remain separate documents unless the plan explicitly includes them.
 

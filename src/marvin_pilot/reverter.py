@@ -48,6 +48,7 @@ class RevertOperation:
     live_revision: dict[str, dict[str, Any]]
     prior_same_target_operation_id: str | None = None
     echo_link: DailyEchoLink | None = None
+    echo_source: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -278,7 +279,7 @@ def _verify_project_occurrence_revert(
     return True
 
 
-def _echo_revert_links(source: ReceiptV1, selected: Sequence[ReceiptOperationV1], client):
+def _echo_revert_links(source: ReceiptV1, selected: Sequence[ReceiptOperationV1], client, history):
     if not any(item.get("echoContinuation") for item in source.sourcePlan.get("operations", [])):
         return {}
     plan = parse_plan_bytes(json.dumps(source.sourcePlan).encode())
@@ -306,11 +307,35 @@ def _echo_revert_links(source: ReceiptV1, selected: Sequence[ReceiptOperationV1]
             ),
             None,
         )
-        if completion is not None and source.status == "partial":
+        if completion is not None:
             companion = by_receipt.get(next(iter(members - {completion})))
-            if companion is not None and companion.status in {"not-started", "stale", "failed"}:
+            if (
+                source.status == "partial"
+                and companion is not None
+                and companion.status in {"not-started", "stale", "failed"}
+            ):
                 without_successor.add(completion)
                 continue
+            if companion and companion.status == "applied":
+                path = history.find_revert_claims(
+                    source_apply_receipt_id=source.receiptId,
+                    operation_ids={companion.operationId},
+                ).get(companion.operationId)
+                previous = history.load(path) if path else None
+                if (
+                    previous
+                    and previous.status == "partial-revert"
+                    and any(
+                        op.status == "reverted"
+                        and op.operationId == companion.operationId
+                        and op.targetId == companion.targetId
+                        for op in previous.operations
+                    )
+                    and client.get_doc(companion.targetId) is None
+                    and companion.targetId in client.database.deleted_revisions
+                ):
+                    without_successor.add(completion)
+                    continue
         raise PlanSemanticError("revert echo completion and successor together")
     result = {
         identifier: (link, identifier not in without_successor)
@@ -322,18 +347,27 @@ def _echo_revert_links(source: ReceiptV1, selected: Sequence[ReceiptOperationV1]
     return result
 
 
-def _check_echo_revert(link: DailyEchoLink, client, *, expecting_successor: bool) -> None:
+def _check_echo_revert(
+    link: DailyEchoLink, client, expected_source, *, expecting_successor: bool
+) -> None:
     source, series, siblings, _ = client.get_echo_context(link.sourceId, link.seriesId)
     if (
         source is None
+        or source != expected_source
+        or source.get("_conflicts")
+        or source.get("deletedAt")
         or source.get("done") is not True
         or source.get("day") != link.completedOn
         or source.get("recurringTaskId") != link.seriesId
         or source.get("echo") is not True
         or series is None
+        or series.get("_conflicts")
+        or series.get("deletedAt")
         or series.get("_rev") != link.seriesRevision
     ):
         raise LivePreconditionError("echo source or template changed after completion")
+    if not expecting_successor and client.get_doc(link.successorId) is not None:
+        raise LivePreconditionError("echo successor has changed; refusing to reopen")
     active_ids = {item.get("_id") for item in siblings}
     if active_ids != ({link.successorId} if expecting_successor else set()):
         raise LivePreconditionError("echo successor has changed; refusing to undo the pair")
@@ -381,7 +415,10 @@ def preflight_revert(
             f"{client.api_base_host}"
         )
     selected = _selected_source_operations(source, only)
-    echo_links = _echo_revert_links(source, selected, client)
+    echo_links = _echo_revert_links(source, selected, client, history)
+    echo_sources = {
+        op.targetId: op.afterDocument for op in source.operations if op.action == "complete"
+    }
     prefetch = getattr(client, "prefetch_revert_operations", None)
     if callable(prefetch):
         prefetch(selected)
@@ -404,7 +441,12 @@ def preflight_revert(
         target_id = source_operation.targetId
         echo_link, expecting_successor = echo_links.get(source_operation.operationId, (None, False))
         if echo_link is not None:
-            _check_echo_revert(echo_link, client, expecting_successor=expecting_successor)
+            _check_echo_revert(
+                echo_link,
+                client,
+                echo_sources.get(echo_link.sourceId),
+                expecting_successor=expecting_successor,
+            )
             if not expecting_successor and client.get_doc(echo_link.successorId) is not None:
                 raise LivePreconditionError(
                     "an unverified echo successor exists; inspect the receipt"
@@ -530,6 +572,7 @@ def preflight_revert(
                 live_revision=_revision_snapshot(live) if live is not None else {},
                 prior_same_target_operation_id=prior_same_target_operation_id,
                 echo_link=echo_link,
+                echo_source=echo_sources.get(echo_link.sourceId) if echo_link else None,
             )
         )
         projected_documents[target_id] = project_compiled_mutation(live, compiled)
@@ -556,6 +599,7 @@ def recheck_revert_operation(
         _check_echo_revert(
             checked.echo_link,
             client,
+            checked.echo_source,
             expecting_successor=checked.source_operation.action == "create",
         )
     series = {}

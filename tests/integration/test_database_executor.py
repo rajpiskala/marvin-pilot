@@ -360,6 +360,58 @@ def test_partial_echo_refuses_foreign_successor_and_can_undo_source_only(
     assert server.documents["source"]["done"] is False
 
 
+def test_completed_linked_successor_blocks_echo(engine):
+    server, client = engine
+    plan, now = echo_plan(engine)
+    server.documents["foreign"] = {
+        **server.documents["source"],
+        "_id": "foreign",
+        "echoId": "source",
+        "done": True,
+    }
+    assert not validate_plan_live(plan, client, now_ms=now).valid
+    assert not server.batches
+
+
+@pytest.mark.parametrize("drift", [True, False])
+def test_echo_undo_checks_source_and_can_resume_verified_delete(
+    engine, tmp_path, monkeypatch, drift
+):
+    server, client = engine
+    plan, now = echo_plan(engine)
+    monkeypatch.setattr("marvin_pilot.preflight.time.time_ns", lambda: now * 1_000_000)
+    archive = HistoryStore(tmp_path / "history")
+    kwargs = dict(
+        client=client,
+        history=archive,
+        now_ms=lambda: now,
+        wall_clock=lambda: datetime.fromtimestamp(now / 1000, UTC),
+    )
+    result = execute_apply(plan, canonical_plan_bytes(plan), approve=lambda _: True, **kwargs)
+    args = (result.receipt, Path(result.receipt_path))
+    original = client.send_reviewed_echo_inverse
+
+    def approve(_):
+        if drift:
+            server.documents["source"].update(_rev="3-new", doneAt=1)
+        return True
+
+    def interrupt(compiled):
+        if compiled.target_id == "source":
+            raise LivePreconditionError("interrupted")
+        return original(compiled)
+
+    monkeypatch.setattr(client, "send_reviewed_echo_inverse", interrupt)
+    with pytest.raises((PartialMutationError, LivePreconditionError)):
+        execute_revert(*args, [], approve=approve, **kwargs)
+    assert (plan.operations[1].target.id in server.documents) is drift
+    assert server.documents["source"]["done"]
+    if not drift:
+        monkeypatch.setattr(client, "send_reviewed_echo_inverse", original)
+        execute_revert(*args, ["finish-echo"], approve=approve, **kwargs)
+        assert not server.documents["source"]["done"]
+
+
 class CouchServer:
     def __init__(self, count=2):
         self.documents = {

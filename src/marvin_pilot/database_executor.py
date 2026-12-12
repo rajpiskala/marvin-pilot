@@ -147,7 +147,11 @@ def database_batch_schedule(
         op = checked.operation
         plain = optimize and _plain_update(checked)
         eligible = database_eligible(checked)
-        isolated = not eligible or (op.target.type in {"category", "project"} and not plain)
+        isolated = (
+            not eligible
+            or getattr(op, "echoContinuation", None) is not None
+            or (op.target.type in {"category", "project"} and not plain)
+        )
         parents = _parent_references(checked) if optimize else set()
         added_bytes = 0 if isolated else _estimated_write_bytes(checked)
         split = None
@@ -307,6 +311,20 @@ def execute_database_apply(checked_plan, handle, *, client, history, wall_clock,
                     receipt.endedAt = rfc3339_utc(wall_clock())
                     failures.append(op.operationId)
                     continue
+                link = getattr(op, "echoContinuation", None)
+                if link and op.action == "create":
+                    original, template, siblings, paused = client.get_echo_context(
+                        link.sourceId, link.seriesId
+                    )
+                    if (
+                        siblings != [document]
+                        or paused
+                        or not original
+                        or not template
+                        or original.get("done") is not True
+                        or template.get("_rev") != link.seriesRevision
+                    ):
+                        raise LivePreconditionError("cannot verify unique echo successor")
                 receipt.status = "applied"
                 receipt.applyIndex = completed + 1
                 receipt.endedAt = rfc3339_utc(wall_clock())
