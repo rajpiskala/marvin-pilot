@@ -3,6 +3,8 @@ from __future__ import annotations
 import copy
 import json
 import os
+import subprocess
+import sys
 import threading
 from contextlib import contextmanager
 from pathlib import Path
@@ -436,6 +438,65 @@ def page(browser):
     yield page
     assert page_errors == []
     context.close()
+
+
+def test_cli_snapshot_remains_interactive_offline_after_process_exit(page, tmp_path: Path) -> None:
+    data = copy.deepcopy(EXAMPLE_PLAN)
+    data["summary"] = "Offline preview: </script> & text"
+    data["expectedAccount"] = {"userId": "123456", "email": "pilot@example.com"}
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps(data), encoding="utf-8")
+    html = tmp_path / "preview.html"
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "marvin_pilot.cli",
+            "visualize",
+            str(plan),
+            "-o",
+            str(html),
+            "--no-open",
+        ],
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        capture_output=True,
+        timeout=20,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert html.as_uri() in completed.stdout
+    plan.unlink()  # The snapshot must not depend on an adjacent plan or asset.
+    requests: list[str] = []
+    errors: list[str] = []
+    page.on("request", lambda request: requests.append(request.url))
+    page.on(
+        "console", lambda message: errors.append(message.text) if message.type == "error" else None
+    )
+    page.context.set_offline(True)
+    page.goto(html.as_uri())
+    page.locator("#plan-view").wait_for(state="visible")
+    assert page.locator("#plan-summary").inner_text() == data["summary"]
+    assert page.locator("#footer-review-mode").text_content() == "Read-only HTML snapshot"
+    assert page.locator(".hierarchy-pane .preview-pane-header h2").all_inner_texts() == [
+        "Current state",
+        "After applying",
+    ]
+    assert not page.get_by_role("button", name="Open plan").is_visible()
+    assert not page.get_by_role("button", name="Apply this reviewed plan").is_visible()
+    assert not page.locator("[contenteditable=true]").count()
+    page.get_by_text("Plan information", exact=True).click()
+    assert page.locator("#plan-account").inner_text() == "pilot@example.com (user ID 123456)"
+    page.get_by_role("radio", name="Changes").click()
+    assert page.locator(".diff-row").count() > 0
+    page.get_by_role("radio", name="After only").click()
+    page.get_by_role("radio", name="Night theme").click()
+    assert page.locator("html").get_attribute("data-theme") == "night"
+    page.reload()
+    assert page.locator("#plan-summary").inner_text() == data["summary"]
+    assert all(url in {html.as_uri()} or url.startswith("data:") for url in requests)
+    assert errors == []
 
 
 def test_preloaded_plan_themes_views_and_preferences(page) -> None:

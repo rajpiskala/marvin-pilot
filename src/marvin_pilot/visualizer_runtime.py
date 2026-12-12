@@ -11,6 +11,22 @@ from urllib.parse import urlsplit
 import httpx
 from platformdirs import user_cache_dir
 
+EXISTING_SUBTASK_MODES = ("expanded", "collapsed")
+
+
+def read_subtasks_preference(path: Path) -> str:
+    try:
+        with path.open("rb") as stream:
+            preferences = json.loads(stream.read(4096))
+    except (OSError, ValueError, RecursionError):
+        return "expanded"
+    if (
+        isinstance(preferences, dict)
+        and preferences.get("existing_subtasks") in EXISTING_SUBTASK_MODES
+    ):
+        return preferences["existing_subtasks"]
+    return "expanded"
+
 
 def session_key(
     plan: str | None,

@@ -118,6 +118,7 @@ from marvin_pilot.plan_set import (
     PlanSetChildReceipt,
     PlanSetReceiptV1,
     ProjectedReader,
+    combine_plan_set,
     combined_preview_plan,
     find_latest_plan_set_receipt,
     find_latest_plan_set_revert,
@@ -147,18 +148,20 @@ from marvin_pilot.unattended import (
     enforce_unattended,
     unattended_plan_blockers,
 )
-from marvin_pilot.visualizer import project_hierarchy_context
+from marvin_pilot.visualizer import build_plan_view, project_hierarchy_context
 from marvin_pilot.visualizer_hierarchy import (
     build_backup_hierarchy_context,
     merge_hierarchy_contexts,
 )
 from marvin_pilot.visualizer_runtime import (
     find_reusable_server,
+    read_subtasks_preference,
     register_server,
     session_key,
     unregister_server,
 )
 from marvin_pilot.visualizer_server import LoadedVisualization, VisualizerServer
+from marvin_pilot.visualizer_snapshot import snapshot_bytes, write_snapshot
 
 SAFETY_CONTRACT = """This CLI separates reviewed Marvin mutations from explicitly bounded
 automation.
@@ -451,6 +454,24 @@ def _read_limited_argument(path: str, *, label: str) -> bytes:
     if len(raw) > MAX_PLAN_BYTES:
         _fail(PlanSyntaxError(f"{label} exceeds the {MAX_PLAN_BYTES}-byte safety limit"))
     return raw
+
+
+@app.command("combine")
+def combine_command(
+    plan_set_path: Annotated[Path, typer.Argument(help="Dependency-ordered plan-set manifest.")],
+    output: Annotated[
+        Path | None,
+        typer.Option(
+            "--output", "-o", help="Create a new plan file; default writes JSON to stdout."
+        ),
+    ] = None,
+) -> None:
+    """Derive one validated plan from an existing set, without reading or writing Marvin."""
+    try:
+        combined = combine_plan_set(load_plan_set(plan_set_path))
+        _write_or_print(prepared_plan_json(combined), output)
+    except MarvinPilotError as exc:
+        _fail(exc)
 
 
 @app.command("prepare")
@@ -1675,6 +1696,45 @@ def _visualization_from_input(
     )
 
 
+def _echo_visualizer_summary(loaded: LoadedVisualization) -> None:
+    if loaded.receipt_id is not None:
+        typer.echo(f"Applied plan — verified receipt {loaded.receipt_id}.")
+    else:
+        typer.echo("Preview only — nothing has been applied.")
+    if loaded.hierarchy is not None:
+        source_summary = (
+            "the backup"
+            if loaded.hierarchy_sources == ("local backup",)
+            else " + ".join(loaded.hierarchy_sources)
+        )
+        typer.echo(
+            f"Hierarchy: {len(loaded.hierarchy.nodes)} active item(s) loaded locally from "
+            f"{source_summary}."
+        )
+    elif loaded.plan is not None:
+        omitted_paths = sum(
+            operation.display is None or f"{side}Path" not in operation.display.model_fields_set
+            for operation in loaded.plan.operations
+            for side in ("before", "after")
+            if not (side == "before" and operation.action == "create")
+            and not (side == "after" and operation.action == "trash")
+        )
+        if omitted_paths:
+            typer.echo(
+                f"Hierarchy note: {omitted_paths} visible state(s) omit typed paths. "
+                "Use --backup BACKUP.json.lzma for local hierarchy resolution."
+            )
+
+
+def _open_visualizer(url: str) -> None:
+    try:
+        opened = webbrowser.open(url)
+    except (OSError, webbrowser.Error):
+        opened = False
+    if not opened:
+        typer.echo("Could not open a browser automatically; use the URL above.", err=True)
+
+
 @app.command("visualize")
 def visualize_command(
     plan_path: Annotated[
@@ -1685,6 +1745,14 @@ def visualize_command(
         bool,
         typer.Option("--no-open", help="Print the local URL without opening a browser."),
     ] = False,
+    serve: Annotated[
+        bool,
+        typer.Option("--serve", help="Keep a local server running to watch source files."),
+    ] = False,
+    output: Annotated[
+        Path | None,
+        typer.Option("--output", "-o", help="Write the snapshot to a new .html file."),
+    ] = None,
     backup: Annotated[
         Path | None,
         typer.Option(
@@ -1733,19 +1801,26 @@ def visualize_command(
         ),
     ] = False,
 ) -> None:
-    """Preview locally; --edit captures text feedback, --allow-apply separately enables apply."""
+    """Open a standalone HTML preview; opt into a server with --serve, --edit, or --allow-apply."""
 
     started = time.perf_counter()
     experimental_database = _experimental_database_requested.get()
-    key = session_key(
-        plan_path, backup, context_plan or [], receipt, allow_apply, edit, experimental_database
+    snapshot = plan_path is not None and not (serve or allow_apply or edit)
+    if output is not None and not snapshot:
+        _fail(PlanSemanticError("--output requires an input plan in standalone snapshot mode"))
+    key = (
+        None
+        if snapshot
+        else session_key(
+            plan_path, backup, context_plan or [], receipt, allow_apply, edit, experimental_database
+        )
     )
     if key is not None:
         reusable = find_reusable_server(key)
         if reusable is not None:
             typer.echo(f"Visualizer: {reusable} (reused running session)")
             if not no_open:
-                webbrowser.open(reusable)
+                _open_visualizer(reusable)
             return
     discovery_ms = (time.perf_counter() - started) * 1000
     if allow_apply and (plan_path is None or plan_path == "-" or receipt is not None):
@@ -1774,6 +1849,47 @@ def visualize_command(
             PlanSemanticError("--allow-apply requires a plan with expectedAccount userId and email")
         )
     context_ms = (time.perf_counter() - started) * 1000 - discovery_ms - parsed_ms
+    preferences_path = default_config_path().with_name("visualizer-preferences.json")
+
+    if snapshot:
+        assert loaded.plan is not None
+        snapshot_started = time.perf_counter()
+        view = build_plan_view(
+            loaded.plan,
+            source_name=loaded.source_name,
+            hierarchy=loaded.hierarchy,
+            hierarchy_sources=loaded.hierarchy_sources,
+            review_state=loaded.review_state,
+            receipt_id=loaded.receipt_id,
+        )
+        account = loaded.plan.expectedAccount
+        try:
+            target = write_snapshot(
+                snapshot_bytes(
+                    view,
+                    existing_subtasks=read_subtasks_preference(preferences_path),
+                    pinned_account=f"{account.email} (user ID {account.userId})"
+                    if account
+                    else None,
+                ),
+                output=output,
+            )
+        except MarvinPilotError as exc:
+            _fail(exc)
+        url = target.as_uri()
+        typer.echo(f"Visualizer: {url}")
+        _echo_visualizer_summary(loaded)
+        typer.echo(
+            "Standalone HTML snapshot. No server, Marvin credential, or API connection is used."
+        )
+        snapshot_ms = (time.perf_counter() - snapshot_started) * 1000
+        typer.echo(
+            f"Startup: parse {parsed_ms:.0f} ms, context {context_ms:.0f} ms, "
+            f"snapshot {snapshot_ms:.0f} ms."
+        )
+        if not no_open:
+            _open_visualizer(url)
+        return
 
     def reload_visualization() -> LoadedVisualization:
         if plan_path is None or plan_path == "-":
@@ -1886,7 +2002,7 @@ def visualize_command(
         review_preflight=browser_preflight if allow_apply else None,
         review_apply=browser_apply if allow_apply else None,
         session_key=key,
-        preferences_path=default_config_path().with_name("visualizer-preferences.json"),
+        preferences_path=preferences_path,
     )
     projection_ms = getattr(server, "projection_ms", 0.0)
     bind_ms = getattr(server, "bind_ms", 0.0)
@@ -1895,33 +2011,7 @@ def visualize_command(
     except OSError:
         registration = None
     typer.echo(f"Visualizer: {server.url}")
-    if loaded.receipt_id is not None:
-        typer.echo(f"Applied plan — verified receipt {loaded.receipt_id}.")
-    else:
-        typer.echo("Preview only — nothing has been applied.")
-    if loaded.hierarchy is not None:
-        source_summary = (
-            "the backup"
-            if loaded.hierarchy_sources == ("local backup",)
-            else " + ".join(loaded.hierarchy_sources)
-        )
-        typer.echo(
-            f"Hierarchy: {len(loaded.hierarchy.nodes)} active item(s) loaded locally from "
-            f"{source_summary}."
-        )
-    elif loaded.plan is not None:
-        omitted_paths = sum(
-            operation.display is None or f"{side}Path" not in operation.display.model_fields_set
-            for operation in loaded.plan.operations
-            for side in ("before", "after")
-            if not (side == "before" and operation.action == "create")
-            and not (side == "after" and operation.action == "trash")
-        )
-        if omitted_paths:
-            typer.echo(
-                f"Hierarchy note: {omitted_paths} visible state(s) omit typed paths. "
-                "Use --backup BACKUP.json.lzma for local hierarchy resolution."
-            )
+    _echo_visualizer_summary(loaded)
     typer.echo(
         "Browser apply is enabled; credentials load only after explicit preflight."
         if allow_apply
@@ -1933,12 +2023,7 @@ def visualize_command(
         f"bind {bind_ms:.0f} ms."
     )
     if not no_open:
-        try:
-            opened = webbrowser.open(server.url)
-        except (OSError, webbrowser.Error):
-            opened = False
-        if not opened:
-            typer.echo("Could not open a browser automatically; use the URL above.", err=True)
+        _open_visualizer(server.url)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

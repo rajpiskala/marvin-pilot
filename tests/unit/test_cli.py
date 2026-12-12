@@ -13,6 +13,7 @@ from typer.testing import CliRunner
 
 import marvin_pilot.cli as cli_module
 import marvin_pilot.config as config_module
+import marvin_pilot.visualizer_snapshot as snapshot_module
 from marvin_pilot import __version__
 from marvin_pilot.cli import app
 from marvin_pilot.errors import CredentialError, LivePreconditionError, RemoteError
@@ -632,7 +633,7 @@ def test_partial_child_receipt_is_recoverable_from_the_parent(
     assert client.documents["task-1"]["title"] == "Old 1"
 
 
-def test_visualize_preloads_without_credentials_and_opens_browser(
+def test_visualize_serve_preloads_without_credentials_and_opens_browser(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     path = tmp_path / "plan.json"
@@ -661,7 +662,7 @@ def test_visualize_preloads_without_credentials_and_opens_browser(
         "_load_config_or_fail",
         lambda: pytest.fail("visualize must not load config or credentials"),
     )
-    result = runner.invoke(app, ["visualize", str(path)])
+    result = runner.invoke(app, ["visualize", str(path), "--serve"])
     assert result.exit_code == 0
     assert calls["source_name"] == "plan.json"
     assert calls["hierarchy"] is None
@@ -720,33 +721,71 @@ def test_visualize_editor_opt_in_stays_offline_and_reloads_saved_path(
     assert calls["reload_visualization"]().plan.summary != "Saved replacement proposal"
 
 
-def test_visualize_no_open_and_missing_path_behavior(
+def _snapshot_payload(path: Path) -> dict:
+    html = path.read_text(encoding="utf-8")
+    return json.loads(
+        html.split('id="snapshot-data" type="application/json">')[1].split("</script>")[0]
+    )
+
+
+def test_visualize_snapshot_opens_file_without_starting_or_discovering_server(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     path = tmp_path / "plan.json"
     write_plan(path)
     opened: list[str] = []
+    monkeypatch.setattr(snapshot_module, "user_cache_dir", lambda _: str(tmp_path))
+    monkeypatch.setattr(
+        cli_module,
+        "find_reusable_server",
+        lambda *_: pytest.fail("snapshot must not discover a server"),
+    )
+    monkeypatch.setattr(
+        cli_module, "VisualizerServer", lambda **_: pytest.fail("snapshot must not start a server")
+    )
+    monkeypatch.setattr(
+        cli_module, "_build_client", lambda *_: pytest.fail("snapshot must not contact Marvin")
+    )
+    monkeypatch.setattr(cli_module.webbrowser, "open", lambda url: opened.append(url) or True)
 
-    class FakeServer:
-        url = "http://127.0.0.1:1234/session/"
-
-        def __init__(self, **_kwargs):
-            pass
-
-        def serve_forever(self):
-            pass
-
-        def shutdown(self):
-            pass
-
-    monkeypatch.setattr(cli_module, "VisualizerServer", FakeServer)
-    monkeypatch.setattr(cli_module.webbrowser, "open", opened.append)
-    result = runner.invoke(app, ["visualize", str(path), "--no-open"])
+    result = runner.invoke(app, ["visualize", str(path)])
+    repeat = runner.invoke(app, ["visualize", str(path), "--no-open"])
     missing = runner.invoke(app, ["visualize", str(tmp_path / "missing.json"), "--no-open"])
     assert result.exit_code == 0
-    assert opened == []
+    assert repeat.exit_code == 0
+    (snapshot,) = (tmp_path / "previews").glob("*.html")
+    assert opened == [snapshot.as_uri()]
+    assert snapshot.as_uri() in result.stdout and snapshot.as_uri() in repeat.stdout
+    rendered = _snapshot_payload(snapshot)["plan"]
+    assert rendered["digest"] == plan_digest(parse_plan_bytes(path.read_bytes()))
+    assert rendered["source_name"] == "plan.json"
+    assert "No server" in result.stdout
     assert missing.exit_code == 2
     assert "not a regular file" in missing.stderr
+
+
+def test_visualize_snapshot_from_stdin_does_not_overwrite_explicit_output(tmp_path: Path) -> None:
+    path = tmp_path / "with spaces.html"
+    args = ["visualize", "-", "--output", str(path), "--no-open"]
+    draft = json.dumps(EXAMPLE_PLAN)
+    created = runner.invoke(app, args, input=draft)
+    content = path.read_bytes()
+    repeated = runner.invoke(app, args, input=draft)
+    assert created.exit_code == 0, created.output
+    assert path.as_uri() in created.stdout
+    assert _snapshot_payload(path)["plan"]["source_name"] == "stdin"
+    assert repeated.exit_code != 0
+    assert "snapshot already exists" in repeated.stderr
+    assert path.read_bytes() == content
+
+
+@pytest.mark.parametrize("mode", [[], ["-", "--edit"], ["-", "--serve"], ["-", "--allow-apply"]])
+def test_visualize_output_requires_snapshot_mode(tmp_path: Path, mode: list[str]) -> None:
+    path = tmp_path / "unused.html"
+    result = runner.invoke(app, ["visualize", *mode, "--output", str(path), "--no-open"])
+    assert result.exit_code != 0
+    assert "--output requires an input plan in standalone snapshot mode" in result.stderr
+    assert not path.exists()
 
 
 def test_visualize_browser_apply_opt_in_uses_live_preflight_and_executor(
@@ -838,12 +877,14 @@ def test_visualize_browser_apply_rejects_unpinned_plan(
     assert "expectedAccount" in result.stderr
 
 
-def test_visualize_loads_optional_backup_hierarchy_without_credentials(
+def test_visualize_snapshot_loads_optional_backup_hierarchy_without_credentials(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     plan_path = tmp_path / "plan.json"
     backup_path = tmp_path / "backup.json"
-    write_plan(plan_path)
+    data = copy.deepcopy(EXAMPLE_PLAN)
+    data["operations"][0].pop("display")
+    write_plan(plan_path, data)
     backup_path.write_text(
         json.dumps(
             [
@@ -853,46 +894,44 @@ def test_visualize_loads_optional_backup_hierarchy_without_credentials(
                     "type": "category",
                     "title": "Home",
                     "parentId": "root",
-                }
+                },
+                {
+                    "_id": "task-wash-dishes-id",
+                    "db": "Tasks",
+                    "title": "Wash the dishes",
+                    "parentId": "home",
+                },
             ]
         ),
         encoding="utf-8",
     )
-    calls: dict[str, object] = {}
-
-    class FakeServer:
-        url = "http://127.0.0.1:1234/session/"
-
-        def __init__(self, *, preloaded_plan, source_name, hierarchy, **kwargs):
-            calls["plan"] = preloaded_plan
-            calls["source_name"] = source_name
-            calls["hierarchy"] = hierarchy
-            calls.update(kwargs)
-
-        def serve_forever(self):
-            calls["served"] = True
-
-        def shutdown(self):
-            calls["shutdown"] = True
-
-    monkeypatch.setattr(cli_module, "VisualizerServer", FakeServer)
     monkeypatch.setattr(
         cli_module,
         "_load_config_or_fail",
         lambda: pytest.fail("visualize must not load config or credentials"),
     )
 
+    html_path = tmp_path / "backup-preview.html"
     result = runner.invoke(
         app,
-        ["visualize", str(plan_path), "--backup", str(backup_path), "--no-open"],
+        [
+            "visualize",
+            str(plan_path),
+            "--backup",
+            str(backup_path),
+            "-o",
+            str(html_path),
+            "--no-open",
+        ],
     )
 
     assert result.exit_code == 0
-    hierarchy = calls["hierarchy"]
-    assert hierarchy.nodes["home"].title == "Home"
-    assert "Hierarchy: 1 active item(s) loaded locally from the backup." in result.stdout
+    preview = _snapshot_payload(html_path)["plan"]
+    assert preview["hierarchy_sources"] == ["local backup"]
+    assert [n["id"] for n in preview["operations"][0]["before_path"]] == ["home"]
+    assert "Hierarchy: 2 active item(s) loaded locally from the backup." in result.stdout
     assert "omit typed paths" not in result.stdout
-    assert "No Marvin credential or API connection" in result.stdout
+    assert "No server, Marvin credential, or API connection" in result.stdout
 
 
 def _write_applied_receipt(path: Path, plan_dict: dict) -> ReceiptV1:
@@ -943,32 +982,32 @@ def test_visualize_verifies_exact_applied_receipt_and_marks_view_applied(
     receipt_path = tmp_path / "receipt.json"
     write_plan(plan_path)
     receipt = _write_applied_receipt(receipt_path, EXAMPLE_PLAN)
-    calls: dict[str, object] = {}
+    project = cli_module.build_plan_view
 
-    class FakeServer:
-        url = "http://127.0.0.1:1234/session/"
+    def project_receipt(*args, hierarchy, **kwargs):
+        assert hierarchy.nodes["task-wash-dishes-id"].parent_id == "receipt-parent"
+        return project(*args, hierarchy=hierarchy, **kwargs)
 
-        def __init__(self, **kwargs):
-            calls.update(kwargs)
-
-        def serve_forever(self):
-            pass
-
-        def shutdown(self):
-            pass
-
-    monkeypatch.setattr(cli_module, "VisualizerServer", FakeServer)
-
+    monkeypatch.setattr(cli_module, "build_plan_view", project_receipt)
+    html_path = tmp_path / "applied.html"
     result = runner.invoke(
         app,
-        ["visualize", str(plan_path), "--receipt", str(receipt_path), "--no-open"],
+        [
+            "visualize",
+            str(plan_path),
+            "--receipt",
+            str(receipt_path),
+            "-o",
+            str(html_path),
+            "--no-open",
+        ],
     )
 
     assert result.exit_code == 0
-    assert calls["review_state"] == "applied"
-    assert calls["receipt_id"] == receipt.receiptId
-    assert calls["hierarchy_sources"] == ("verified apply receipt",)
-    assert calls["hierarchy"].nodes["task-wash-dishes-id"].parent_id == "receipt-parent"
+    plan = _snapshot_payload(html_path)["plan"]
+    assert plan["review_state"] == "applied"
+    assert plan["receipt_id"] == str(receipt.receiptId)
+    assert plan["hierarchy_sources"] == ["verified apply receipt"]
     assert "Applied plan — verified receipt" in result.stdout
 
 
@@ -996,13 +1035,36 @@ def test_visualize_rejects_receipt_for_a_different_plan(
     assert "does not exactly match" in result.stderr
 
 
-def test_visualize_projects_repeatable_prerequisite_plans_locally(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("plan_set", [False, True])
+def test_visualize_projects_prerequisite_or_two_phase_plan_set(
+    tmp_path: Path, plan_set: bool
 ) -> None:
     plan_path = tmp_path / "plan.json"
     context_path = tmp_path / "phase-one.json"
-    write_plan(plan_path)
     project_id = "22222222-2222-4222-8222-222222222222"
+    account = {"email": "pilot@example.com", "userId": "123456"}
+    write_plan(
+        plan_path,
+        {
+            "schemaVersion": 1,
+            "planId": "44444444-4444-4444-8444-444444444444",
+            "createdAt": "2026-08-30T12:01:00-07:00",
+            "summary": "Add a task in the prerequisite project.",
+            "expectedAccount": account,
+            "operations": [
+                {
+                    "operationId": "create-child",
+                    "action": "create",
+                    "target": {"type": "task", "id": "55555555-5555-4555-8555-555555555555"},
+                    "reason": "Exercise the projected destination hierarchy.",
+                    "after": {
+                        "title": "Review the design",
+                        "parent": {"id": project_id, "title": "Earlier phase project"},
+                    },
+                },
+            ],
+        },
+    )
     write_plan(
         context_path,
         {
@@ -1010,6 +1072,7 @@ def test_visualize_projects_repeatable_prerequisite_plans_locally(
             "planId": "33333333-3333-4333-8333-333333333333",
             "createdAt": "2026-08-30T12:00:00-07:00",
             "summary": "Create a prerequisite project.",
+            "expectedAccount": account,
             "operations": [
                 {
                     "operationId": "create-project",
@@ -1021,36 +1084,41 @@ def test_visualize_projects_repeatable_prerequisite_plans_locally(
             ],
         },
     )
-    calls: dict[str, object] = {}
-
-    class FakeServer:
-        url = "http://127.0.0.1:1234/session/"
-
-        def __init__(self, **kwargs):
-            calls.update(kwargs)
-
-        def serve_forever(self):
-            pass
-
-        def shutdown(self):
-            pass
-
-    monkeypatch.setattr(cli_module, "VisualizerServer", FakeServer)
-
+    html_path = tmp_path / "context.html"
+    if plan_set:
+        manifest = tmp_path / "manifest.json"
+        manifest.write_text(
+            json.dumps(
+                {
+                    "planSetVersion": 1,
+                    "planSetId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                    "summary": "Preview both phases.",
+                    "expectedAccount": account,
+                    "plans": [
+                        {"path": context_path.name},
+                        {"path": plan_path.name, "dependsOn": [context_path.name]},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        inputs = [str(manifest)]
+    else:
+        inputs = [str(plan_path), "--context-plan", str(context_path)]
     result = runner.invoke(
         app,
-        [
-            "visualize",
-            str(plan_path),
-            "--context-plan",
-            str(context_path),
-            "--no-open",
-        ],
+        ["visualize", *inputs, "-o", str(html_path), "--no-open"],
     )
 
-    assert result.exit_code == 0
-    assert calls["hierarchy"].nodes[project_id].title == "Earlier phase project"
-    assert calls["hierarchy_sources"] == ("prerequisite plan projection",)
+    assert result.exit_code == 0, result.output
+    plan = _snapshot_payload(html_path)["plan"]
+    assert plan["total_operations"] == (2 if plan_set else 1)
+    assert plan["hierarchy_sources"] == [
+        "plan-set projection (2 dependency-ordered phases)"
+        if plan_set
+        else "prerequisite plan projection"
+    ]
+    assert plan["operations"][-1]["after_path"][-1]["id"] == project_id
 
 
 def test_live_describe_requires_a_credential_before_network_access(

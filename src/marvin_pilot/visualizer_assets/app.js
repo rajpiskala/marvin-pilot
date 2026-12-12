@@ -4,6 +4,9 @@ const THEME_KEY = "marvinPilot.visualizer.theme.v1";
 const VIEW_KEY = "marvinPilot.visualizer.comparisonView.v1";
 const SELECTION_KEY = "marvinPilot.visualizer.selectionMode.v1";
 const TITLE_DENSITY_KEY = "marvinPilot.visualizer.titleDensity.v1";
+const SNAPSHOT_SUBTASKS_KEY = "marvinPilot.visualizer.snapshotSubtasks.v1";
+const SUBTASK_MODES = ["expanded", "collapsed"];
+const snapshotData = document.querySelector("#snapshot-data");
 const THEMES = ["light", "dusk", "night"];
 const VIEWS = ["split", "before", "after"];
 const MODES = ["preview", "changes"];
@@ -70,7 +73,7 @@ let textRequest = null;
 let textSaveError = "";
 let textReviewPath = null;
 let pollingCurrent = false;
-const textClientId = crypto.randomUUID();
+const textClientId = snapshotData ? null : crypto.randomUUID();
 const pendingTextEdits = new Map();
 const savedTextEdits = new Map();
 let manualOperations = new Set();
@@ -1807,6 +1810,7 @@ async function responseJson(response) {
 }
 
 async function loadFile(file) {
+  if (snapshotData) return;
   clearError();
   if (!file) {
     return;
@@ -1896,6 +1900,7 @@ async function pollCurrentPlan() {
 }
 
 async function postReviewedAction(route, payload) {
+  if (snapshotData) throw new Error("This HTML snapshot is read-only.");
   const response = await fetch(`api/${route}`, {
     method: "POST",
     headers: {
@@ -2176,6 +2181,10 @@ elements.titleDensity.addEventListener("change", () => {
 elements.existingSubtasksMode.addEventListener("change", async () => {
   const control = elements.existingSubtasksMode;
   setExistingSubtasksMode(control.value, true);
+  if (snapshotData) {
+    savePreference(SNAPSHOT_SUBTASKS_KEY, existingSubtasksMode);
+    return;
+  }
   control.disabled = true;
   try {
     await postReviewedAction("display-preferences", { existing_subtasks: existingSubtasksMode });
@@ -2343,5 +2352,25 @@ elements.sections.addEventListener("keydown", (event) => {
 window.addEventListener("scroll", updateJumpDirections, { passive: true });
 elements.sections.addEventListener("scroll", updateJumpDirections, { passive: true, capture: true });
 
-loadCurrentPlan();
-window.setInterval(pollCurrentPlan, 750);
+if (snapshotData) {
+  elements.openAnother.hidden = true;
+  document.querySelector(".topbar-title").removeAttribute("href");
+  elements.footerReviewMode.textContent = "Read-only HTML snapshot";
+  elements.localGuarantee.textContent =
+    "This HTML contains a copy of the preview. Keep it private. No Marvin credential is loaded.";
+  try {
+    const snapshot = JSON.parse(snapshotData.textContent);
+    elements.accountRow.hidden = !snapshot.pinned_account;
+    elements.account.textContent = snapshot.pinned_account || "";
+    setExistingSubtasksMode(
+      readPreference(SNAPSHOT_SUBTASKS_KEY, SUBTASK_MODES, snapshot.existing_subtasks),
+    );
+    renderPlan(snapshot.plan);
+  } catch (_error) {
+    elements.landing.hidden = true;
+    showError("Could not read this HTML snapshot. Generate a fresh preview with Marvin Pilot.");
+  }
+} else {
+  loadCurrentPlan();
+  window.setInterval(pollCurrentPlan, 750);
+}

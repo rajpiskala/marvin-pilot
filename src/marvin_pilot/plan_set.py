@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
-from uuid import UUID, uuid4
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from pydantic import Field, StrictStr, ValidationError, field_validator, model_validator
 
@@ -21,7 +21,14 @@ from marvin_pilot.errors import (
     PlanSyntaxError,
 )
 from marvin_pilot.models.plan_v1 import ChangePlanV1, ClosedModel, ExpectedAccount
-from marvin_pilot.plan_io import MAX_PLAN_BYTES, load_plan, plan_digest
+from marvin_pilot.plan_hierarchy import derive_plan_paths
+from marvin_pilot.plan_io import (
+    MAX_PLAN_BYTES,
+    canonical_plan_bytes,
+    load_plan,
+    parse_plan_bytes,
+    plan_digest,
+)
 
 
 class PlanSetEntry(ClosedModel):
@@ -182,6 +189,45 @@ def combined_preview_plan(loaded: LoadedPlanSet) -> ChangePlanV1:
         reviewDisplay=None,
         operations=[operation for item in loaded.plans for operation in item.plan.operations],
     )
+
+
+def combine_plan_set(loaded: LoadedPlanSet) -> ChangePlanV1:
+    """Author a new single plan; require full single-plan validation."""
+    operations = []
+    prior_ids: dict[str, list[str]] = {}
+    for item in loaded.plans:
+        prerequisite_ids = [
+            operation_id for path in item.entry.dependsOn for operation_id in prior_ids[path]
+        ]
+        for operation in item.plan.operations:
+            if prerequisite_ids:
+                operation = operation.model_copy(
+                    update={
+                        "dependsOnOperations": list(
+                            dict.fromkeys([*operation.dependsOnOperations, *prerequisite_ids])
+                        )
+                    }
+                )
+            operations.append(operation)
+        prior_ids[item.entry.path] = [op.operationId for op in item.plan.operations]
+
+    created_at = max(
+        (item.plan.createdAt for item in loaded.plans),
+        key=lambda timestamp: datetime.fromisoformat(timestamp.replace("Z", "+00:00")),
+    )
+    plan = combined_preview_plan(loaded).model_copy(
+        update={
+            "planId": str(uuid5(NAMESPACE_URL, f"marvin-pilot:combine:{plan_set_digest(loaded)}")),
+            "createdAt": created_at,
+            "operations": operations,
+        }
+    )
+    try:
+        return parse_plan_bytes(canonical_plan_bytes(derive_plan_paths(plan)))
+    except (PlanSemanticError, PlanSyntaxError) as exc:
+        raise PlanSemanticError(
+            f"cannot combine this plan set into one plan; keep its phases separate: {exc}"
+        ) from exc
 
 
 def new_plan_set_receipt(loaded: LoadedPlanSet) -> PlanSetReceiptV1:
