@@ -6,6 +6,7 @@ from typer.testing import CliRunner
 import marvin_pilot.cli as cli
 from marvin_pilot.config import AppConfig
 from marvin_pilot.database import DatabaseCredentials, DatabaseMarvinClient
+from marvin_pilot.errors import CredentialError
 
 
 @pytest.mark.parametrize("experimental", [False, True])
@@ -14,6 +15,7 @@ def test_client_factory_only_loads_database_credentials_when_explicitly_enabled(
 ):
     account = SimpleNamespace(account_user_id="123456", account_email="pilot@example.com")
     api = SimpleNamespace(
+        _pacer=SimpleNamespace(last_request_started=None),
         api_base_host="https://serv.amazingmarvin.com",
         api_base_url="https://serv.amazingmarvin.com/api",
         check_connection=lambda: account,
@@ -79,8 +81,66 @@ def test_global_flag_is_explicit_per_invocation_and_not_saved_in_config(monkeypa
     for args in [["--experimental-use-db", "doctor"], ["doctor"]]:
         result = runner.invoke(cli.app, args)
         assert result.exit_code == 0, result.output
-    assert seen == [True, False]
+    assert seen == [True, None]
     assert "_experimental_use_db" not in config.model_dump()
+
+
+@pytest.mark.parametrize("profile", ["missing", "invalid", "present"])
+def test_auto_uses_db_unless_profile_is_absent(monkeypatch, profile):
+    account = SimpleNamespace(account_user_id="123456", account_email="pilot@example.com")
+    api = SimpleNamespace(
+        api_base_host="test",
+        api_base_url="test",
+        check_connection=lambda: account,
+        close=lambda: None,
+        _pacer=SimpleNamespace(last_request_started=None),
+    )
+    monkeypatch.setattr(cli, "MarvinClient", lambda *a, **kw: api)
+    monkeypatch.setattr(cli, "load_full_access_token", lambda *a, **kw: "fake")
+
+    def lookup(verified):
+        assert verified is account
+        if profile == "missing":
+            raise cli.DatabaseNotConfigured("absent")
+        if profile == "invalid":
+            raise CredentialError("invalid")
+        return DatabaseCredentials(
+            "123456", "pilot@example.com", "https://db.test", "db", "test", "fake"
+        )
+
+    monkeypatch.setattr(cli, "load_database_credentials", lookup)
+    monkeypatch.setattr(
+        cli, "CouchDatabase", lambda credentials, **kw: SimpleNamespace(credentials=credentials)
+    )
+    if profile == "invalid":
+        with pytest.raises(CredentialError, match="invalid"):
+            cli._build_client(AppConfig(), None)
+    else:
+        assert isinstance(cli._build_client(AppConfig(), None), DatabaseMarvinClient) == (
+            profile == "present"
+        )
+    if profile == "missing":
+        with pytest.raises(cli.DatabaseNotConfigured):
+            cli._build_client(AppConfig(engine="database"), None)
+    assert cli._build_client(AppConfig(engine="api"), None) is api
+
+
+def test_engine_preference_and_override(tmp_path, monkeypatch):
+    from marvin_pilot.config import load_config, save_config
+
+    path = tmp_path / "test.toml"
+    monkeypatch.setattr(cli, "load_config", lambda: load_config(path))
+    monkeypatch.setattr(cli, "save_config", lambda config: save_config(config, path))
+    runner = CliRunner()
+    for option in ("api", "database", "auto"):
+        assert runner.invoke(cli.app, ["config", "engine", option]).exit_code == 0
+        assert load_config(path).engine == option
+        assert runner.invoke(cli.app, ["--engine", "api", "config", "show"]).exit_code == 0
+        assert load_config(path).engine == option
+    assert (
+        runner.invoke(cli.app, ["--engine", "api", "--experimental-use-db", "doctor"]).exit_code
+        != 0
+    )
 
 
 def test_forget_db_access_verifies_api_account_without_loading_db_credentials(monkeypatch):

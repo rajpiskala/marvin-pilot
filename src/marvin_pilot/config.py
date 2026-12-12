@@ -34,7 +34,8 @@ class AppConfig(BaseModel):
     """Non-secret settings. The full-access token must never be stored here."""
 
     model_config = ConfigDict(extra="forbid")
-    _experimental_use_db: bool = PrivateAttr(default=False)
+    _experimental_use_db: bool | None = PrivateAttr(default=None)
+    engine: Literal["auto", "database", "api"] = "auto"
 
     api_base_url: StrictStr = DEFAULT_API_BASE_URL
     credential_mode: Literal["keyring", "prompt", "file"] = "keyring"
@@ -140,6 +141,7 @@ def config_as_toml(config: AppConfig) -> str:
 
     values = config.model_dump()
     lines = [
+        f"engine = {_toml_string(values['engine'])}",
         f"api_base_url = {_toml_string(values['api_base_url'])}",
         f"credential_mode = {_toml_string(values['credential_mode'])}",
         f"history_dir = {_toml_string(values['history_dir'])}",

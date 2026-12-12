@@ -19,7 +19,7 @@ def session_key(
     receipt: Path | None,
     allow_apply: bool,
     allow_edit: bool = False,
-    experimental_database: bool = False,
+    experimental_database: bool | None = False,
 ) -> str | None:
     """Return a path-only key; stdin and chooser sessions are not reusable."""
 
@@ -30,7 +30,9 @@ def session_key(
     paths.extend((str(receipt.resolve()) if receipt else None, allow_apply))
     if allow_edit:
         paths.append("editable")
-    if experimental_database:
+    if allow_apply and experimental_database is None:
+        paths.append("auto-engine")
+    elif experimental_database:
         paths.append("experimental-database")
     return hashlib.sha256(json.dumps(paths, separators=(",", ":")).encode()).hexdigest()
 

@@ -136,10 +136,11 @@ The full guide covers [compact draft preparation](https://github.com/rajpiskala/
 
 Run `marvin-pilot --help`, `marvin-pilot COMMAND --help`, or read the [complete command reference](https://github.com/rajpiskala/marvin-pilot/blob/main/docs/reference.md#core-commands).
 
-An opt-in [experimental database engine](https://github.com/rajpiskala/marvin-pilot/blob/main/docs/experimental-database.md) can batch live
-reads and independent task and simple project edits. It requires separately stored, powerful database
-credentials and the global `--experimental-use-db` flag. Normal API mode stays the default;
-the same approval, impact limits, validation, and recovery receipts still apply.
+Pilot prefers the [database engine](https://github.com/rajpiskala/marvin-pilot/blob/main/docs/experimental-database.md)
+when the verified account has stored database credentials. Otherwise it uses the API.
+Use `marvin-pilot config engine api` to keep using the API, or
+`marvin-pilot --engine api apply PLAN` for one command. Both engines enforce the same
+approval policy and write recovery receipts. A database error never triggers a retry via API.
 
 ## 🛡️ Safety at a glance
 
