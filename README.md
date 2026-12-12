@@ -71,11 +71,12 @@ Marvin context  →  AI draft  →  prepare + validate  →  review  →  apply
 Marvin Pilot requires Python 3.11 or newer. Install the stable release from PyPI with [pipx](https://pipx.pypa.io/):
 
 ```console
-pipx install "marvin-pilot==1.0.1"
+pipx install marvin-pilot
 marvin-pilot --version
 ```
 
-To install the current source checkout instead:
+Once 1.1.0 is published, you can pin it with `pipx install "marvin-pilot==1.1.0"`.
+Until then, install the current source checkout for 1.1.0 features:
 
 ```console
 git clone https://github.com/rajpiskala/marvin-pilot.git

@@ -76,11 +76,11 @@ Marvin Pilot requires **Python 3.11+**. Install the stable release from PyPI wit
 [pipx](https://pipx.pypa.io/):
 
 ```console
-pipx install "marvin-pilot==1.0.1"
+pipx install marvin-pilot
 marvin-pilot --version
 ```
 
-To install the current source checkout instead:
+If your installed version predates 1.1.0, use the source checkout for the new features:
 
 ```console
 git clone https://github.com/rajpiskala/marvin-pilot.git
@@ -936,7 +936,7 @@ an edit made between that read and the write can still race the rename or undo.
 ### Experimental one-day echo completion
 
 An echo recurrence advances when its current instance is completed. Pilot does not silently
-complete only the source. To opt in to a reviewed continuation, use the experimental database
+complete only the source. To opt in to a reviewed continuation, use the database
 engine and put `"echoTimezone": "America/Los_Angeles"` (or the actual IANA zone) on that compact
 draft's `complete` operation. Supply the exact occurrence ID and a `completedAt` for its
 current scheduled date. `prepare --live` emits an explicitly linked completion and successor

@@ -12,15 +12,15 @@ Password from that same account's Settings → API database-access section**.
 
 ```console
 marvin-pilot config set-database-access
-marvin-pilot --experimental-use-db doctor
-marvin-pilot --experimental-use-db context search "Example project" --live
-marvin-pilot --experimental-use-db stage draft.json --output plan.json
-marvin-pilot --experimental-use-db apply plan.json --require-digest <digest-from-stage>
-marvin-pilot --experimental-use-db revert path/to/receipt.json
+marvin-pilot --engine database doctor
+marvin-pilot --engine database context search "Example project" --live
+marvin-pilot --engine database stage draft.json --output plan.json
+marvin-pilot --engine database apply plan.json --require-digest <digest-from-stage>
+marvin-pilot --engine database revert path/to/receipt.json
 marvin-pilot config forget-database-access
 ```
 
-The global flag is a compatibility alias for `--engine database`. Put either before the
+The legacy `--experimental-use-db` flag is an alias for `--engine database`. Put either before the
 command. Save a preference with `marvin-pilot config engine auto` (default), `api` or
 `database`. Auto selects the API only when the verified account has no database profile.
 **Upgrading with stored credentials?** Select `config engine api` before your first live
