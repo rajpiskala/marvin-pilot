@@ -840,8 +840,9 @@ class VisualizerServer:
                                 result,
                                 text_version,
                             )
+                        public = {k: v for k, v in result.items() if k != "_route"}
                         self._send_json(
-                            HTTPStatus.OK, {"challenge": challenge, "preflight": result}
+                            HTTPStatus.OK, {"challenge": challenge, "preflight": public}
                         )
                         return
                     with owner._lock:

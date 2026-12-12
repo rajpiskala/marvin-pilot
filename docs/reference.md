@@ -2,9 +2,11 @@
 
 This is the comprehensive user and behavior reference. For the project overview and a short first-run workflow, start with the [README](../README.md).
 
-The opt-in [experimental database engine](experimental-database.md) adds bulk live reads
-and independent writes behind the global `--experimental-use-db` flag. API mode remains
-the default; credentials, compatibility paths and recovery limits are documented separately.
+By default Pilot uses the [database engine](experimental-database.md) when the verified
+account has stored DB credentials, and the public API otherwise. Save a preference with
+`marvin-pilot config engine auto`, `api` or `database`. Override it for one invocation with
+`marvin-pilot --engine api …` or `marvin-pilot --engine database …`. The old
+`--experimental-use-db` flag still requires database mode. A configured DB failure stops the command.
 
 For an existing generated recurring task, a compact draft can name the exact task ID
 without repeating `target.recurrence`: `prepare --live` resolves its current series/title

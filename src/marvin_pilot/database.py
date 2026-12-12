@@ -59,11 +59,15 @@ class DatabaseCredentials:
         return self.server.rstrip("/") + "/" + quote(self.database, safe="")
 
 
+class DatabaseNotConfigured(CredentialError):
+    """Only a missing profile permits automatic API selection."""
+
+
 def load_database_credentials(account, *, keyring_backend=keyring) -> DatabaseCredentials:
     try:
         raw = keyring_backend.get_password(DATABASE_KEYRING_SERVICE, account.account_user_id)
         if raw is None:
-            raise CredentialError(
+            raise DatabaseNotConfigured(
                 "no database credentials for this account; run config set-database-access"
             )
         credentials = DatabaseCredentials(**json.loads(raw))
