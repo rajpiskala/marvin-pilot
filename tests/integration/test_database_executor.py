@@ -360,6 +360,29 @@ def test_partial_echo_refuses_foreign_successor_and_can_undo_source_only(
     assert server.documents["source"]["done"] is False
 
 
+def test_echo_source_drift_during_successor_insert_is_not_success(engine, tmp_path, monkeypatch):
+    server, client = engine
+    plan, now = echo_plan(engine)
+    monkeypatch.setattr("marvin_pilot.preflight.time.time_ns", lambda: now * 1_000_000)
+
+    def concurrent_edit(server):
+        if len(server.batches) == 2:
+            server.documents["source"].update(_rev="3-changed", doneAt=1)
+
+    server.after_write = concurrent_edit
+    with pytest.raises(PartialMutationError):
+        execute_apply(
+            plan,
+            canonical_plan_bytes(plan),
+            client=client,
+            history=HistoryStore(tmp_path / "history"),
+            approve=lambda _: True,
+            now_ms=lambda: now,
+            wall_clock=lambda: datetime.fromtimestamp(now / 1000, UTC),
+        )
+    assert len(server.batches) == 2
+
+
 def test_completed_linked_successor_blocks_echo(engine):
     server, client = engine
     plan, now = echo_plan(engine)
@@ -407,6 +430,9 @@ def test_echo_undo_checks_source_and_can_resume_verified_delete(
     assert (plan.operations[1].target.id in server.documents) is drift
     assert server.documents["source"]["done"]
     if not drift:
+        monkeypatch.setattr(client, "send_reviewed_echo_inverse", None)
+        with pytest.raises(LivePreconditionError, match="requires the DB engine"):
+            execute_revert(*args, ["finish-echo"], approve=approve, **kwargs)
         monkeypatch.setattr(client, "send_reviewed_echo_inverse", original)
         execute_revert(*args, ["finish-echo"], approve=approve, **kwargs)
         assert not server.documents["source"]["done"]

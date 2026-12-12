@@ -294,6 +294,10 @@ def _echo_revert_links(source: ReceiptV1, selected: Sequence[ReceiptOperationV1]
             links[operation.operationId] = link
             all_by_group.setdefault(link.sourceId, set()).add(operation.operationId)
     chosen = {operation.operationId for operation in selected}
+    if chosen.intersection(links) and not callable(
+        getattr(client, "send_reviewed_echo_inverse", None)
+    ):
+        raise LivePreconditionError("reverting an echo continuation requires the DB engine")
     without_successor = set()
     for members in all_by_group.values():
         chosen_members = members & chosen
@@ -342,8 +346,6 @@ def _echo_revert_links(source: ReceiptV1, selected: Sequence[ReceiptOperationV1]
         for identifier, link in links.items()
         if identifier in chosen
     }
-    if result and not callable(getattr(client, "send_reviewed_echo_inverse", None)):
-        raise LivePreconditionError("reverting an echo continuation requires the DB engine")
     return result
 
 

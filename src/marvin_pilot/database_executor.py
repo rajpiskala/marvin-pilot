@@ -340,12 +340,19 @@ def execute_database_apply(
                     original, template, siblings, paused = client.get_echo_context(
                         link.sourceId, link.seriesId
                     )
+                    recorded = next(
+                        r.afterDocument
+                        for r in receipts.values()
+                        if r.targetId == link.sourceId and r.action == "complete"
+                    )
                     if (
                         siblings != [document]
                         or paused
                         or not original
                         or not template
                         or original.get("done") is not True
+                        or original != recorded
+                        or template.get("_conflicts")
                         or template.get("_rev") != link.seriesRevision
                     ):
                         raise LivePreconditionError("cannot verify unique echo successor")
