@@ -58,6 +58,8 @@ def _parent_hint(operation: Operation, side: Side) -> tuple[bool, str | None]:
 
 def _boundaries(operations: list[Operation]) -> tuple[_Boundary, _Boundary]:
     before, after = _Boundary(), _Boundary()
+    moves: set[str] = set()
+    renames: set[str] = set()
     for operation in operations:
         for side, state in (("before", before), ("after", after)):
             parent = None
@@ -83,8 +85,30 @@ def _boundaries(operations: list[Operation]) -> tuple[_Boundary, _Boundary]:
         fields = getattr(operation, "after", None)
         if fields is not None and fields.title is not None:
             after.titles[target_id] = fields.title
+            if fields.title != target.title:
+                renames.add(target_id)
         if fields is not None and "parent" in fields.model_fields_set:
             after.parents[target_id] = _parent_hint(operation, "after")[1]
+            if not parent_known or after.parents[target_id] != parent:
+                moves.add(target_id)
+    # An intermediate path can differ only where the plan actually moves or renames a node.
+    for identifier in before.hints.keys() | after.hints.keys():
+        hints = before.hints.get(identifier, []) + after.hints.get(identifier, [])
+        if identifier not in moves:
+            parents = [p for _, p in hints]
+            parents.extend(
+                s.parents[identifier] for s in (before, after) if identifier in s.parents
+            )
+            _unique(
+                [None if p in _ROOTS else p for p in parents],
+                identifier=identifier,
+                side="before",
+                field_name="parents",
+            )
+        if identifier not in renames:
+            titles = [node.title for node, _ in hints]
+            titles.extend(s.titles[identifier] for s in (before, after) if identifier in s.titles)
+            _unique(titles, identifier=identifier, side="before", field_name="titles")
     return before, after
 
 

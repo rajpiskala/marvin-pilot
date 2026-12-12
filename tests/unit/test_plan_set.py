@@ -147,6 +147,23 @@ def test_combine_refuses_conflicting_unmodified_ancestors(tmp_path: Path) -> Non
         combine_plan_set(load_plan_set(path))
 
 
+@pytest.mark.parametrize("unchanged", ["parents", "titles"])
+def test_combine_preserves_evidence_on_unchanged_fields(tmp_path, unchanged):
+    path = _write_hierarchy_set(tmp_path)
+    second_path = tmp_path / "two.json"
+    second = json.loads(second_path.read_text(encoding="utf-8"))
+    op = second["operations"][0]
+    if unchanged == "parents":
+        del op["before"]["parent"], op["after"]["parent"]
+        op["display"]["beforePath"] = op["display"]["afterPath"]
+    else:
+        del op["before"]["title"], op["after"]["title"]
+        op["target"]["title"] = "Unrelated title"
+    second_path.write_text(json.dumps(second), encoding="utf-8")
+    with pytest.raises(PlanSemanticError, match=f"conflicting {unchanged}"):
+        combine_plan_set(load_plan_set(path))
+
+
 def test_derivation_preserves_an_explicitly_unknown_path_and_typed_inbox() -> None:
     plan = _plan("11111111-1111-4111-8111-111111111111", "move-to-inbox")
     plan["operations"][0].update(
