@@ -1037,6 +1037,16 @@ def validate_plan_live(
                     expected=failed_operation_id,
                     found=None,
                 )
+            # For a single create read its parent first, so the availability
+            # check can be the last network request before unattended apply.
+            if total == 1 and isinstance(operation, CreateOperation):
+                parent = operation.after.parent
+                if (
+                    parent
+                    and parent.id not in {"root", "unassigned"}
+                    and parent.id not in planned_creates
+                ):
+                    cache[parent.id] = reader.get_doc(parent.id)
             if target_id not in cache:
                 cache[target_id] = reader.get_doc(target_id)
             live = cache[target_id]

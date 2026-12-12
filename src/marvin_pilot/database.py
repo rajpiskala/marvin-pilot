@@ -131,7 +131,10 @@ class CouchDatabase:
                 if response.status_code in {401, 403}:
                     raise CredentialError("database authentication/authorization failed")
                 if response.status_code == 429:
-                    raise RemoteError("database rate limited this request; wait before retrying")
+                    raise RemoteError(
+                        "database rate limited this request; wait before retrying",
+                        http_status_code=429,
+                    )
                 if not response.is_success:
                     if mutation and response.status_code >= 500:
                         raise AmbiguousMutationError("database write outcome is unknown")

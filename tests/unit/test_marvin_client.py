@@ -51,6 +51,37 @@ def client_for(
     )
 
 
+def test_unattended_proofs_are_short_lived_and_bound(monkeypatch):
+    clock = FakeTime()
+    monkeypatch.setattr("marvin_pilot.marvin_client.time.monotonic", clock.clock)
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.path)
+        if request.url.path.endswith("/me"):
+            return json_response(200, {"userId": "123", "email": "pilot@example.com"})
+        return httpx.Response(404)
+
+    client = client_for(handler)
+    client.bind_unattended_apply()
+    client.check_connection()
+    client.check_connection()
+    assert len(calls) == 1
+    client.get_doc("a")
+    clock.sleep(2)
+    assert not client.consume_recent_absence("a")
+    client.get_doc("b")
+    client.get_doc("c")
+    assert not client.consume_recent_absence("b")
+    assert not client.consume_recent_absence("c")
+    clock.sleep(60)
+    client.check_connection()
+    assert calls.count("/api/me") == 2
+    client._client.headers["X-Full-Access-Token"] = "replacement"
+    with pytest.raises(CredentialError, match="binding changed"):
+        client.check_connection()
+
+
 def test_get_doc_encodes_id_and_uses_only_full_access_header() -> None:
     seen: list[httpx.Request] = []
 

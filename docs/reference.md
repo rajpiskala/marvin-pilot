@@ -226,7 +226,7 @@ Ask your AI:
 
 For new plans, include `expectedAccount: {"userId":"…","email":"…"}` from a verified context
 or `doctor` result. Live validation checks the account before reading target documents, and apply
-checks it again immediately before any write. Bounded unattended apply requires this binding.
+checks it again after interactive approval. Unattended CLI apply can reuse the same bound client's identity for less than 60 seconds. Bounded unattended apply requires this binding.
 
 ### Stage before approval
 
@@ -287,8 +287,7 @@ a mutation endpoint. Use `--json` for stable diagnostics containing the plan ind
 target ID, check name, expected value, and live value. Progress remains on stderr, leaving stdout
 machine-readable.
 The summary reports unique documents/metadata collections checked and elapsed time. Within a plan,
-and across projected phases in a plan set, reads are cached by stable ID; apply still performs an
-uncached concurrency recheck immediately before each write.
+and across projected phases in a plan set, reads are cached by stable ID; apply still performs fresh checks before writes. Up to ten independent DB task creates share an absence check, then each insert must succeed without a revision and verify separately.
 
 For a large plan, narrow only the advisory live scan:
 
@@ -364,8 +363,8 @@ Get-Content plans/small-change.json -Raw | marvin-pilot apply --unattended -
 
 Unattended apply skips only the controlling-terminal requirement and approval prompt. Schema and
 semantic validation, the general operation ceiling, full live preflight, account verification,
-strict concurrency, pending receipt creation, per-operation rechecks, mutation verification, and
-failure journaling remain mandatory.
+strict concurrency, pending receipt creation, target checks, mutation verification, and
+failure journaling remain mandatory. A single unattended API create can reuse the final preflight ID check for less than a second if no request intervened. API checks cannot eliminate the race between reading and writing.
 
 Impact counts each plan operation plus every embedded subtask involved in a task create, subtask
 update, or task Trash. For example, creating one project and four plain tasks has impact 5; creating
@@ -534,6 +533,7 @@ it returns documents whose stored day equals DATE and explicitly does not claim 
 | `marvin-pilot context today --live`   | Get authoritative Today context and ancestry |
 | `marvin-pilot prepare INPUT …`        | Compile intent or safely rebase plan metadata |
 | `marvin-pilot stage INPUT …`          | Stage a locked artifact, live diagnostics, and a review diff |
+| `marvin-pilot combine MANIFEST …`    | Derive one plan and its hierarchy from compatible phases |
 | `marvin-pilot validate PLAN`          | Strictly validate a plan offline           |
 | `marvin-pilot validate PLAN --live`   | Collect read-only live diagnostics         |
 | `marvin-pilot describe PLAN`          | Describe as text, Markdown, or JSON         |
@@ -551,16 +551,26 @@ it returns documents whose stored day equals DATE and explicitly does not claim 
 
 ## Visual review
 
-`marvin-pilot visualize` opens a credential-free local browser view of the proposed changes.
-Reopening the same file and options while its visualizer is still running reuses the existing
-loopback server. File-backed views watch the plan, dependency/context plans, backup, and receipt;
-valid edits refresh the page without resetting the selected mode, filters, expansion, or scroll.
-An invalid edit leaves the last good view visible with an error and disables browser apply.
-Startup timing is broken out by discovery, parsing, context, and projection/server bind.
+`marvin-pilot visualize PLAN` writes a self-contained read-only HTML snapshot, opens it, and
+returns the terminal. The diff, hierarchy, filters, and comparison controls work offline. No
+server is started. The same works for stdin, plan-set manifests and receipt-backed reviews.
+The snapshot is a local copy of the rendered plan, so keep it private. It doesn't change when
+the input does; rerun the command to preview a new revision.
 
 ```console
 marvin-pilot visualize plan.json
+marvin-pilot visualize plan.json --output preview.html --no-open
 ```
+
+Without `--output`, Pilot writes the snapshot to its local user cache. Explicit output must be a
+new `.html` file in an existing directory. `--no-open` prints the file URL without opening a tab.
+Each distinct snapshot stays in the cache until removed; identical previews reuse the same path.
+You can delete a saved HTML copy using its printed path without changing the source plan or receipt.
+
+Use `--edit` to reopen a file-backed plan with title and subtask autosave, or `--serve` for the
+live read-only view that watches the source plan and its related files. Running `visualize` with
+no input also starts the local server so the browser can validate an uploaded plan. Server modes
+reuse a matching running session. They otherwise keep running until stopped with Ctrl+C.
 
 For a single file-backed plan with `expectedAccount.userId` and `expectedAccount.email`, a human
 may explicitly enable **Apply this reviewed plan**:
@@ -577,11 +587,9 @@ review or preflight invalidates approval; reload and review the new version. Bro
 stdin, plan sets, and receipt-backed historical views cannot be applied from the visualizer.
 Without `--allow-apply`, visual review never loads a Marvin credential or calls its API.
 
-The local HTTP server is intentional. A self-contained `file://` HTML snapshot could present a
-one-time view, but browser file-origin rules prevent reliable fetches of adjacent input data, and
-static HTML cannot watch source files or safely bind a reviewed artifact to live preflight and
-receipt-backed apply. The server listens only on `127.0.0.1`; mutation endpoints additionally
-require the session URL, exact same Origin, and a per-session CSRF header. The CLI apply workflow
+The local server listens only on `127.0.0.1`; mutation endpoints additionally require the session
+URL, exact same Origin, and a per-session CSRF header. Changing the source invalidates any
+pending browser apply approval. Standalone HTML has no edit or apply controls. The CLI apply workflow
 remains available independently.
 
 If an AI-authored plan contains parent IDs but omits the optional typed display paths, supply a
@@ -867,6 +875,28 @@ Live validation projects successful earlier phases over a shared read cache, app
 runs phases forward, and revert uses the recorded child receipts in reverse dependency order.
 Plan-set parent receipts are integrity checked and link every child receipt. `revert --only` can
 select operation IDs across phases.
+
+### One plan for one cleanup
+
+When the work is one approval, prefer a single draft. `prepare` and `prepare --rebase-live` derive
+ancestor paths for the whole plan. If an early operation edits a task and a later one moves or
+renames the task's project, the preview shows the task under the original hierarchy on the left
+and the final hierarchy on the right. That does not add a move operation to the task.
+
+To combine already prepared, compatible phases, run:
+
+```console
+marvin-pilot combine cleanup.plan-set.json --output cleanup.plan.json
+marvin-pilot visualize cleanup.plan.json
+```
+
+`combine` is offline. It creates a new plan with the same account, writes, before values and
+revision locks. It preserves phase order and carries explicit phase prerequisites to the
+operations in each dependent phase. Pilot re-derives the ancestor paths and runs the usual
+single-plan validation. If the evidence is contradictory or the workflow still requires a phase
+boundary (for example, completing a project that was just created), keep the manifest.
+The original files and receipts are untouched; approvals and apply history do not transfer.
+Review and live-validate the new artifact before considering an apply.
 
 ### Recurring tasks
 

@@ -859,6 +859,165 @@ def test_single_write_does_not_adopt_a_revision_changed_after_recheck(engine):
     assert server.documents["task-0"]["title"] == "Synthetic task 0"
 
 
+def create_ops(count):
+    return [
+        {
+            "operationId": f"insert-{i}",
+            "action": "create",
+            "target": {"type": "task", "id": f"b25703d6-307a-4502-8264-{i:012d}"},
+            "after": {"title": f"Synthetic {i}"},
+            "reason": "Exercise paced creates.",
+        }
+        for i in range(count)
+    ]
+
+
+def test_create_windows_bound_reads_and_preserve_paced_writes(engine, tmp_path):
+    server, client = engine
+    ops = create_ops(12)
+    result = apply(make_plan(server, ops), client, HistoryStore(tmp_path))
+    assert result.receipt.status == "applied"
+    assert server.calls.count("_all_docs") == 15
+    assert [len(b) for b in server.batches] == [1] * 12
+    assert all("_rev" not in b[0] for b in server.batches)
+
+
+def test_create_conflict_does_not_claim_competitor_or_send_tail(engine, tmp_path):
+    server, client = engine
+    ops = create_ops(3)
+    second = ops[1]["target"]["id"]
+    other = {"_id": second, "_rev": "1-other", "title": "Other writer"}
+    server.after_write = lambda s: s.documents.setdefault(second, other)
+    history = HistoryStore(tmp_path)
+    with pytest.raises(PartialMutationError):
+        apply(make_plan(server, ops), client, history)
+    receipt = history.load(history.list_paths()[0])
+    assert [op.status for op in receipt.operations] == ["applied", "failed", "not-started"]
+    assert server.documents[second] == other
+    assert len(server.batches) == 2
+    assert ops[2]["target"]["id"] not in server.documents
+
+
+def test_uncertain_create_stops_window_without_resending(engine, tmp_path):
+    server, client = engine
+    server.ambiguous = True
+    history = HistoryStore(tmp_path)
+    apply(make_plan(server, create_ops(3)), client, history)
+    receipt = history.load(history.list_paths()[0])
+    assert len(server.batches) == 3
+    assert [op.status for op in receipt.operations] == ["applied"] * 3
+
+
+@pytest.mark.parametrize("with_parent", [True, False])
+def test_single_unattended_create_http_budget(engine, tmp_path, with_parent):
+    from marvin_pilot.marvin_client import MarvinClient
+
+    server, _ = engine
+    ops = create_ops(1)
+    if with_parent:
+        server.documents["parent"] = {
+            "_id": "parent",
+            "db": "Categories",
+            "type": "project",
+            "title": "Example",
+        }
+        ops[0]["after"]["parent"] = {"id": "parent"}
+    plan = make_plan(server, ops)
+    calls = []
+
+    def respond(request):
+        route = request.url.path.split("/")[-1]
+        calls.append(route)
+        if route == "me":
+            return httpx.Response(200, json={"userId": "123456", "email": "pilot@example.com"})
+        if route == "doc":
+            doc = server.documents.get(request.url.params["id"])
+            return httpx.Response(200, json=doc) if doc else httpx.Response(404)
+        assert route == "create"
+        return httpx.Response(200, json=json.loads(request.content))
+
+    client = MarvinClient(
+        "synthetic", transport=httpx.MockTransport(respond), pacer=RequestPacer(0)
+    )
+    client.bind_unattended_apply()
+    client.check_connection()
+    apply(plan, client, HistoryStore(tmp_path))
+    assert calls == ["me"] + ["doc"] * (1 + int(with_parent)) + ["create"]
+
+
+def test_schedule_failure_does_not_create_parent_or_journal(engine, tmp_path, monkeypatch):
+    from marvin_pilot import database_executor
+
+    server, client = engine
+    history = HistoryStore(tmp_path)
+
+    def broken_schedule(operations):
+        yield operations[:1]
+        raise ValueError("invalid schedule")
+
+    monkeypatch.setattr(database_executor, "independent_batches", broken_schedule)
+    with pytest.raises(ValueError, match="invalid schedule"):
+        apply(make_plan(server, create_ops(2)), client, history)
+    assert not history.list_paths() and not server.batches
+
+
+def test_project_and_seven_creates_keep_parent_boundary(engine, tmp_path):
+    server, client = engine
+    ops = create_ops(8)
+    ops[0]["target"]["type"] = "project"
+    for op in ops[1:]:
+        op["after"]["parent"] = {"id": ops[0]["target"]["id"]}
+        op["dependsOnOperations"] = ["insert-0"]
+    history = HistoryStore(tmp_path)
+    result = apply(make_plan(server, ops), client, history)
+    assert (
+        server.calls
+        == ["_all_docs", "_all_docs", "_bulk_docs", "_all_docs", "_all_docs"]
+        + ["_bulk_docs", "_all_docs"] * 7
+    )
+    execute_revert(
+        result.receipt,
+        Path(result.receipt_path),
+        [],
+        client=client,
+        history=history,
+        approve=lambda _: True,
+        now_ms=lambda: NOW + 1000,
+    )
+    assert not any(op["target"]["id"] in server.documents for op in ops)
+
+
+def test_create_rate_limit_never_resends_or_claims_unsent(engine, tmp_path, monkeypatch):
+    from marvin_pilot.errors import RemoteError
+
+    server, client = engine
+    write = client.database.write_documents
+
+    def limited(docs):
+        if server.batches:
+            raise RemoteError("rate limited", http_status_code=429)
+        return write(docs)
+
+    monkeypatch.setattr(client.database, "write_documents", limited)
+    history = HistoryStore(tmp_path)
+    with pytest.raises(PartialMutationError, match="rate limited"):
+        apply(make_plan(server, create_ops(3)), client, history)
+    receipt = history.load(history.list_paths()[0])
+    assert [o.status for o in receipt.operations] == ["applied", "unknown", "not-started"]
+    assert len(server.batches) == 1
+    monkeypatch.setattr(client.database, "write_documents", write)
+    execute_revert(
+        receipt,
+        history.list_paths()[0],
+        [],
+        client=client,
+        history=history,
+        approve=lambda _: True,
+        now_ms=lambda: NOW + 1000,
+    )
+    assert receipt.operations[0].targetId not in server.documents
+
+
 def test_create_parent_before_children_and_revert_in_reverse_order(engine, tmp_path):
     server, client = engine
     category = "b25703d6-307a-4502-8264-c5351265e86c"

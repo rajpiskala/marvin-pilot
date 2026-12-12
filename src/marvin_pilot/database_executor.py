@@ -172,7 +172,9 @@ def database_batch_schedule(
         ):
             # Only combine a simple project edit with other proven plain edits.
             split = "project-edit-boundary"
-        elif isinstance(op, CreateOperation) and creates:
+        elif batch and bool(creates) != isinstance(op, CreateOperation):
+            split = "create-boundary"
+        elif isinstance(op, CreateOperation) and creates and (not optimize or creates >= 10):
             split = "create-limit"
         if batch and split:
             yield DatabaseBatch(tuple(batch), reason)
@@ -221,18 +223,34 @@ def reconciled_database_match(document, expected, deleted_revision):
     return without_revision(document) == without_revision(expected)
 
 
-def execute_database_apply(checked_plan, handle, *, client, history, wall_clock, progress=None):
+def execute_database_apply(
+    checked_plan, handle, *, batches, client, history, wall_clock, progress=None
+):
     from marvin_pilot.executor import ApplyResult, _send_mutation, compiled_mutation_matches
 
     completed = 0
     total = len(checked_plan.operations)
     receipts = {r.operationId: r for r in handle.receipt.operations}
     runtime_revisions = {}
-    for batch in independent_batches(checked_plan.operations):
+
+    # Share a fresh absence check, but finish each insert's receipt before the next send.
+    def windows():
+        for group in batches:
+            if len(group) > 1 and isinstance(group[0].operation, CreateOperation):
+                for i, item in enumerate(group):
+                    yield (item,), group if i == 0 else ()
+            else:
+                yield group, group
+
+    for batch, prefetch in windows():
         sending = False
         current_receipt = receipts[batch[0].operation.operationId]
         try:
-            client.prefetch_operations([checked.operation for checked in batch])
+            if prefetch:
+                client.prefetch_operations([checked.operation for checked in prefetch])
+                if len(prefetch) > 1 and isinstance(prefetch[0].operation, CreateOperation):
+                    for candidate in prefetch:
+                        recheck_operation(candidate, client, strict_concurrency=True)
             documents = []
             for checked in batch:
                 op = checked.operation
@@ -244,26 +262,31 @@ def execute_database_apply(checked_plan, handle, *, client, history, wall_clock,
                     raise LivePreconditionError(
                         f"operation {op.operationId!r} is missing its prior runtime revision"
                     )
-                current = recheck_operation(
-                    checked,
-                    client,
-                    strict_concurrency=checked_plan.strict_concurrency,
-                    expected_revision=expected_revision
-                    if checked.prior_same_target_operation_id
-                    else None,
+                # Subsequent creates are conditional inserts with no _rev.
+                current = (
+                    None
+                    if not prefetch
+                    else recheck_operation(
+                        checked,
+                        client,
+                        strict_concurrency=checked_plan.strict_concurrency,
+                        expected_revision=expected_revision
+                        if checked.prior_same_target_operation_id
+                        else None,
+                    )
                 )
                 current_receipt.beforeDocument = deepcopy(current)
                 if database_eligible(checked):
                     documents.append(client.mutation_document(checked.compiled, current))
             if documents:
                 client.database.validate_write_documents(documents)
-            for checked in batch:
-                receipts[checked.operation.operationId].status = "sending"
-            history.persist(handle)
-            sending = True
             outcomes = None
             ambiguous = False
             try:
+                for checked in batch:
+                    receipts[checked.operation.operationId].status = "sending"
+                history.persist(handle)
+                sending = True
                 if database_eligible(batch[0]):
                     outcomes = client.database.write_documents(documents)
                 else:
@@ -297,6 +320,7 @@ def execute_database_apply(checked_plan, handle, *, client, history, wall_clock,
                     failure = "deletion revision could not be verified"
                 elif (
                     ambiguous
+                    and row is None
                     and database_eligible(checked)
                     and not reconciled_database_match(
                         document,
@@ -376,8 +400,14 @@ def execute_database_apply(checked_plan, handle, *, client, history, wall_clock,
                 )
                 receipt.endedAt = rfc3339_utc(wall_clock())
             path = history.finalize(handle, "partial" if completed or sending else "failed")
+            reason = (
+                " (rate limited; wait and reconcile before retrying)"
+                if getattr(exc, "http_status_code", None) == 429
+                else ""
+            )
             raise PartialMutationError(
-                f"database apply stopped; {completed}/{total} verified applied; receipt {path}"
+                f"database apply stopped{reason}; {completed}/{total} verified applied; "
+                f"receipt {path}"
             ) from exc
     path = history.finalize(handle, "applied")
     return ApplyResult(receipt=handle.receipt, receipt_path=str(path))

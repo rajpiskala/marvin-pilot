@@ -4,9 +4,15 @@ All notable changes to Marvin Pilot are documented here.
 
 ## Unreleased
 
+- Support reviewed one-day echo completion with a linked successor and paired undo.
+
 - Fill exact generated-occurrence series/date identity during compact draft preparation,
   using the selected document's live scheduled day rather than its ID prefix. Explicit
   identity is never silently corrected, and echo/coupled-feature guards remain active.
+
+- Generate a standalone HTML snapshot for ordinary `visualize PLAN` runs and exit after
+  opening it. Keep the local server for `--edit`, `--allow-apply`, the file chooser, or
+  explicit live previews with `--serve`.
 
 - Add an opt-in `--experimental-use-db` engine with account-bound OS-keyring credentials,
   batched authoritative reads, per-document CAS bulk writes and receipt-backed recovery.

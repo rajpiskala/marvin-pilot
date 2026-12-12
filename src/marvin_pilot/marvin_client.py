@@ -91,6 +91,9 @@ class MarvinClient:
         if parsed.scheme != "https" or not parsed.netloc or parsed.query or parsed.fragment:
             raise ValueError("api_base_url must be an HTTPS origin/path without query or fragment")
         self._token = full_access_token
+        self._unattended_binding = None
+        self._account_proof: tuple[float, ConnectionCheck] | None = None
+        self._missing: tuple[str, float] | None = None
         self._jitter = jitter
         self._max_response_bytes = max_response_bytes
         self._pacer = pacer or RequestPacer(minimum_request_interval_ms)
@@ -118,6 +121,23 @@ class MarvinClient:
         """Return the credential-free configured API base URL."""
 
         return str(self._client.base_url).rstrip("/")
+
+    def bind_unattended_apply(self) -> None:
+        """Scope fast checks to this CLI invocation's single-use, noninteractive client."""
+        self._unattended_binding = (self._client, self.api_base_url)
+
+    def _check_binding(self) -> None:
+        if self._unattended_binding and (
+            self._unattended_binding != (self._client, self.api_base_url)
+            or self._client.headers.get("X-Full-Access-Token") != self._token
+        ):
+            raise CredentialError("unattended client binding changed")
+
+    def consume_recent_absence(self, identifier: str) -> bool:
+        """Only an immediately adjacent absence result can serve as the create recheck."""
+        self._check_binding()
+        proof, self._missing = self._missing, None
+        return proof is not None and proof[0] == identifier and time.monotonic() - proof[1] < 1
 
     def close(self) -> None:
         self._client.close()
@@ -175,10 +195,12 @@ class MarvinClient:
         mutation: bool = False,
         allowed_statuses: frozenset[int] = frozenset(),
     ) -> httpx.Response:
+        self._missing = None
         transient_attempts = 0
         rate_limit_attempts = 0
         while True:
             self._pacer.wait()
+            self._check_binding()
             try:
                 response = self._client.request(method, endpoint, params=params, json=payload)
             except httpx.TimeoutException as exc:
@@ -261,13 +283,17 @@ class MarvinClient:
         response = self._request(
             "GET", "doc", params={"id": item_id}, allowed_statuses=frozenset({404})
         )
-        if response.status_code == 404:
-            return None
-        document = self._json_value(response, required_object=True)
+        document = (
+            {"error": "not_found", "reason": "missing"}
+            if response.status_code == 404
+            else self._json_value(response, required_object=True)
+        )
         if document.get("error") == "not_found" and document.get("reason") in {
             "missing",
             "deleted",
         }:
+            if self._unattended_binding:
+                self._missing = (item_id, time.monotonic())
             return None
         if "error" in document:
             error = str(document.get("error", "unknown"))[:100]
@@ -278,6 +304,12 @@ class MarvinClient:
     def check_connection(self) -> ConnectionCheck:
         """Verify full-access authentication and return canonical account identity."""
 
+        self._check_binding()
+        if self._unattended_binding and self._account_proof:
+            when, account = self._account_proof
+            if time.monotonic() - when < 60:
+                return account
+        self._account_proof = None
         response = self._request("GET", "me")
         if not response.is_success:
             raise RemoteError(
@@ -328,7 +360,7 @@ class MarvinClient:
                 http_status_code=response.status_code,
             )
 
-        return ConnectionCheck(
+        account = ConnectionCheck(
             account_email=email,
             account_user_id=rendered_user_id,
             method=response.request.method,
@@ -336,6 +368,8 @@ class MarvinClient:
             status_code=response.status_code,
             reason_phrase=response.reason_phrase,
         )
+        self._account_proof = (time.monotonic(), account)
+        return account
 
     def get_labels(self) -> list[dict[str, Any]]:
         """Fetch label metadata using the full token's compatible read endpoint."""

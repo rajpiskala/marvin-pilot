@@ -8,6 +8,11 @@ import pytest
 
 from marvin_pilot.compiler import compile_operation
 from marvin_pilot.errors import LivePreconditionError, PlanSemanticError, PlanSyntaxError
+from marvin_pilot.field_registry import (
+    compile_fields_for_target,
+    live_field_matches,
+    recurring_task_field_matches,
+)
 from marvin_pilot.plan_io import canonical_plan_bytes, parse_plan_bytes
 from marvin_pilot.prepare import SnapshotReader, parse_draft_bytes, prepare_draft, rebase_plan_live
 from marvin_pilot.visualizer import build_plan_view
@@ -288,6 +293,74 @@ def test_prepare_fills_identity_before_lock_uuid_and_paths() -> None:
     assert [node.title for node in create.display.afterPath] == ["Work", "New project"]
 
 
+def test_prepare_and_rebase_use_plan_boundaries_when_ancestor_moves_and_renames() -> None:
+    source = documents()
+    source.extend(
+        [
+            {"_id": "archive", "db": "Categories", "type": "category", "title": "Archive"},
+            {
+                "_id": "nested",
+                "db": "Categories",
+                "type": "project",
+                "title": "Notes",
+                "parentId": "project-1",
+            },
+            {
+                "_id": "task-2",
+                "db": "Tasks",
+                "title": "Review notes",
+                "parentId": "project-1",
+                "updatedAt": 43,
+            },
+        ]
+    )
+    source[3]["parentId"] = "nested"
+    value = draft_value()
+    value["operations"] = [
+        {
+            "operationId": "edit-early",
+            "action": "update",
+            "target": {"type": "task", "id": "task-1"},
+            "reason": "Clarify the next action.",
+            "after": {"title": "Finish the work"},
+        },
+        {
+            "operationId": "relocate-project",
+            "action": "update",
+            "target": {"type": "project", "id": "project-1"},
+            "reason": "File the archived work in its new home.",
+            "after": {"title": "Archived project", "parent": {"id": "archive"}},
+        },
+        {
+            "operationId": "edit-late",
+            "action": "update",
+            "target": {"type": "task", "id": "task-2"},
+            "reason": "Clarify the verification.",
+            "after": {"title": "Verify the results"},
+        },
+    ]
+    plan = prepare_draft(
+        parse_draft_bytes(json.dumps(value).encode()), SnapshotReader(source), now_ms=NOW_MS
+    )
+    refreshed = rebase_plan_live(
+        plan, SnapshotReader(source), account_reader=AccountReader(), now_ms=NOW_MS + 1000
+    )
+    for candidate in (plan, refreshed):
+        early, project, late = candidate.operations
+        assert [n.title for n in early.display.beforePath] == ["Work", "Old project", "Notes"]
+        assert [n.title for n in early.display.afterPath] == [
+            "Archive",
+            "Archived project",
+            "Notes",
+        ]
+        assert [n.title for n in project.display.beforePath] == ["Work"]
+        assert [n.title for n in project.display.afterPath] == ["Archive"]
+        assert [n.title for n in late.display.beforePath] == ["Work", "Old project"]
+        assert [n.title for n in late.display.afterPath] == ["Archive", "Archived project"]
+        assert early.expectedUpdatedAt == 42 and late.expectedUpdatedAt == 43
+        assert "parent" not in early.after.model_fields_set | late.after.model_fields_set
+
+
 @pytest.mark.parametrize("target_type", ["task", "project"])
 @pytest.mark.parametrize("live", [False, True])
 def test_prepare_and_refresh_chain_lock_only_initial_state(target_type: str, live: bool) -> None:
@@ -500,6 +573,48 @@ def test_prepare_preserves_relative_order_and_reconstructs_duration_and_orbit() 
     assert operation.before.estimatedTimeDuration == "15m"
     assert operation.before.orbit is False
     assert operation.siblingOrder.afterId == "task-2"
+
+
+@pytest.mark.parametrize("target_type", ["task", "recurringTask"])
+@pytest.mark.parametrize(("native_before", "expected"), [(0, "0m"), (None, None)])
+def test_prepare_preserves_zero_estimate_and_rebase_still_rejects_drift(
+    target_type: str, native_before: int | None, expected: str | None
+) -> None:
+    source = documents()
+    source[-1]["timeEstimate"] = native_before
+    if target_type == "recurringTask":
+        source[-1].update(db="RecurringTasks", recurringType="task", type="weekly")
+    value = draft_value()
+    value["operations"] = [
+        {
+            "operationId": "set-estimate",
+            "action": "update",
+            "target": {"type": target_type, "id": "task-1"},
+            "after": {"estimatedTimeDuration": "10m"},
+            "reason": "Supply an estimate without losing the exact stored before-value.",
+        }
+    ]
+    plan = prepare_draft(
+        parse_draft_bytes(json.dumps(value).encode()), SnapshotReader(source), now_ms=NOW_MS
+    )
+    operation = plan.operations[0]
+    assert operation.before.estimatedTimeDuration == expected
+    assert compile_fields_for_target(target_type, {"estimatedTimeDuration": expected}) == {
+        "timeEstimate": native_before
+    }
+    matcher = recurring_task_field_matches if target_type == "recurringTask" else live_field_matches
+    assert matcher("estimatedTimeDuration", expected, source[-1])
+    assert not matcher("estimatedTimeDuration", "0m" if expected is None else None, source[-1])
+    if native_before == 0:
+        rebase_plan_live(
+            plan, SnapshotReader(source), account_reader=AccountReader(), now_ms=NOW_MS + 1_000
+        )
+    source[-1]["timeEstimate"] = 60_000
+    assert not matcher("estimatedTimeDuration", expected, source[-1])
+    with pytest.raises(LivePreconditionError, match="semantic review is required"):
+        rebase_plan_live(
+            plan, SnapshotReader(source), account_reader=AccountReader(), now_ms=NOW_MS + 2_000
+        )
 
 
 def test_prepare_resolves_one_normalized_backup_title_but_rejects_ambiguity() -> None:

@@ -45,7 +45,7 @@ your API token, remote data or local receipts. Revoke it in Marvin if the creden
 | Independent ordinary task updates, completions, deletions | `_bulk_docs` with checked `_rev`, up to 200 targets per batch, size permitting |
 | Open project title/schedule edits | Can share a batch with independent ordinary task edits and other independent simple project edits |
 | Other project/category changes | Isolated DB writes with existing hierarchy/empty-container guards |
-| Creates | DB writes, at most one create per request to respect new-item pacing |
+| Creates | Up to ten independent task creates share a fresh absence check and verify individually. One paced insert per request; projects and categories stay isolated. |
 | Recurring occurrences and recurrence definitions | Existing API write path, explicitly journaled as compatibility operations |
 | Receipt audit and revert preflight | Batched DB reads |
 | Revert | Sequential conflict-checked inverse writes; ordinary documents use DB, recurrence uses API |
@@ -59,7 +59,9 @@ and recurrence compatibility add requests. The documented average daily cloud bu
 applies; this engine is not permission to bypass it.
 
 When selecting a database profile, Pilot reuses the API identity check for initial
-preflight. It still re-verifies the account after approval. During recheck, it uses
+preflight. Interactive approval still requires a new identity check. An unattended
+CLI apply can reuse the identity for less than 60 seconds on the same bound client.
+During recheck, it uses
 the previously observed ancestor IDs to fetch targets and ancestors together. The
 IDs are only read hints: all documents and revisions are fetched fresh, and newly
 discovered ancestors are read before proceeding.
