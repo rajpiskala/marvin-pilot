@@ -2,7 +2,16 @@
 
 All notable changes to Marvin Pilot are documented here.
 
-## Unreleased
+## 1.1.0
+
+- Prefer the database for accounts with stored database access. API-only accounts
+  keep using the API. Set `config engine api` to opt out or use `--engine api` once.
+  Browser approval now binds the engine and database destination.
+- Share absence checks for independent database creates while verifying and
+  journaling each conditional insert before sending the next.
+- Rename one generated project occurrence without changing the recurring project.
+- Combine compatible plans and resolve hierarchy across the whole preview.
+  Preserve explicit zero-minute estimates.
 
 - Support reviewed one-day echo completion with a linked successor and paired undo.
 
@@ -14,10 +23,9 @@ All notable changes to Marvin Pilot are documented here.
   opening it. Keep the local server for `--edit`, `--allow-apply`, the file chooser, or
   explicit live previews with `--serve`.
 
-- Add an opt-in `--experimental-use-db` engine with account-bound OS-keyring credentials,
+- Add a database engine with account-bound OS-keyring credentials,
   batched authoritative reads, per-document CAS bulk writes and receipt-backed recovery.
-  Default API behavior and approval/impact limits remain unchanged. Recurrence writes
-  retain API compatibility; recovery writes remain sequential.
+  Approval and impact limits remain unchanged. Recovery writes remain sequential.
 
 - Add read-only `context search --live` for current categories/projects, with account
   verification, ranked candidates, hierarchy warnings, and no cache (#23).

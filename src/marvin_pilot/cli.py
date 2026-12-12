@@ -3008,7 +3008,7 @@ Recurrence targets and fields:
   - Series subtasks compile to Marvin's ordered subtaskList and are copied into newly generated
     occurrences. Generated occurrences use normal ordered task subtasks.
   - Echo occurrence deletion and ordinary completion stay blocked because they can affect the
-    next task. To prepare a reviewed one-day completion, use --experimental-use-db with
+    next task. To prepare a reviewed one-day completion, use --engine database with
     prepare --live and put echoTimezone (an IANA zone) and an explicit completedAt on the draft
     completion. Pilot previews and checks the completion and new successor separately.
     Existing successors and more complex cadences are not supported by this path.

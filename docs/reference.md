@@ -936,7 +936,7 @@ an edit made between that read and the write can still race the rename or undo.
 ### Experimental one-day echo completion
 
 An echo recurrence advances when its current instance is completed. Pilot does not silently
-complete only the source. To opt in to a reviewed continuation, use the experimental database
+complete only the source. To opt in to a reviewed continuation, use the database
 engine and put `"echoTimezone": "America/Los_Angeles"` (or the actual IANA zone) on that compact
 draft's `complete` operation. Supply the exact occurrence ID and a `completedAt` for its
 current scheduled date. `prepare --live` emits an explicitly linked completion and successor
