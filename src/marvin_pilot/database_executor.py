@@ -166,7 +166,9 @@ def database_batch_schedule(
         ):
             # Only combine a simple project edit with other proven plain edits.
             split = "project-edit-boundary"
-        elif isinstance(op, CreateOperation) and creates:
+        elif batch and bool(creates) != isinstance(op, CreateOperation):
+            split = "create-boundary"
+        elif isinstance(op, CreateOperation) and creates and (not optimize or creates >= 10):
             split = "create-limit"
         if batch and split:
             yield DatabaseBatch(tuple(batch), reason)
@@ -215,15 +217,19 @@ def reconciled_database_match(document, expected, deleted_revision):
     return without_revision(document) == without_revision(expected)
 
 
-def execute_database_apply(checked_plan, handle, *, client, history, wall_clock, progress=None):
+def execute_database_apply(
+    checked_plan, handle, *, batches, client, history, wall_clock, progress=None
+):
     from marvin_pilot.executor import ApplyResult, _send_mutation, compiled_mutation_matches
 
     completed = 0
     total = len(checked_plan.operations)
     receipts = {r.operationId: r for r in handle.receipt.operations}
     runtime_revisions = {}
-    for batch in independent_batches(checked_plan.operations):
+    for batch in batches:
         sending = False
+        attempted = set()
+        grouped_creates = len(batch) > 1 and isinstance(batch[0].operation, CreateOperation)
         current_receipt = receipts[batch[0].operation.operationId]
         try:
             client.prefetch_operations([checked.operation for checked in batch])
@@ -251,17 +257,31 @@ def execute_database_apply(checked_plan, handle, *, client, history, wall_clock,
                     documents.append(client.mutation_document(checked.compiled, current))
             if documents:
                 client.database.validate_write_documents(documents)
-            for checked in batch:
-                receipts[checked.operation.operationId].status = "sending"
-            history.persist(handle)
-            sending = True
             outcomes = None
             ambiguous = False
             try:
-                if database_eligible(batch[0]):
-                    outcomes = client.database.write_documents(documents)
+                if grouped_creates:
+                    # Share prefetch and verification, not the creation rate budget.
+                    # Each insert has no _rev: a competing writer must conflict.
+                    outcomes = {}
+                    for checked, doc in zip(batch, documents, strict=True):
+                        identifier = doc["_id"]
+                        receipts[checked.operation.operationId].status = "sending"
+                        history.persist(handle)
+                        sending = True
+                        attempted.add(identifier)
+                        outcomes.update(client.database.write_documents([doc]))
+                        if outcomes[identifier].get("error"):
+                            break
                 else:
-                    _send_mutation(client.api, batch[0].compiled)
+                    for checked in batch:
+                        receipts[checked.operation.operationId].status = "sending"
+                    history.persist(handle)
+                    sending = True
+                    if database_eligible(batch[0]):
+                        outcomes = client.database.write_documents(documents)
+                    else:
+                        _send_mutation(client.api, batch[0].compiled)
             except AmbiguousMutationError:
                 # Read every target before deciding which part of an uncertain batch committed.
                 ambiguous = True
@@ -275,6 +295,12 @@ def execute_database_apply(checked_plan, handle, *, client, history, wall_clock,
                 document = after[op.target.id]
                 row = outcomes.get(op.target.id) if outcomes is not None else None
                 failure = None
+                if grouped_creates and op.target.id not in attempted:
+                    receipt.status = "failed"
+                    receipt.error = "not sent after an earlier create stopped"
+                    receipt.endedAt = rfc3339_utc(wall_clock())
+                    failures.append(op.operationId)
+                    continue
                 if row is not None and row.get("error"):
                     failure = "database rejected this item; refresh the plan before retrying"
                 elif not compiled_mutation_matches(document, checked.compiled):
@@ -291,6 +317,7 @@ def execute_database_apply(checked_plan, handle, *, client, history, wall_clock,
                     failure = "deletion revision could not be verified"
                 elif (
                     ambiguous
+                    and row is None
                     and database_eligible(checked)
                     and not reconciled_database_match(
                         document,
@@ -348,7 +375,10 @@ def execute_database_apply(checked_plan, handle, *, client, history, wall_clock,
                 receipt = receipts[checked.operation.operationId]
                 if receipt.status == "applied":
                     continue
-                receipt.status = "unknown" if sending else "failed"
+                was_sent = sending and (
+                    not grouped_creates or checked.operation.target.id in attempted
+                )
+                receipt.status = "unknown" if was_sent else "failed"
                 receipt.error = (
                     str(exc)
                     if isinstance(exc, LivePreconditionError)
@@ -356,8 +386,14 @@ def execute_database_apply(checked_plan, handle, *, client, history, wall_clock,
                 )
                 receipt.endedAt = rfc3339_utc(wall_clock())
             path = history.finalize(handle, "partial" if completed or sending else "failed")
+            reason = (
+                " (rate limited; wait and reconcile before retrying)"
+                if getattr(exc, "http_status_code", None) == 429
+                else ""
+            )
             raise PartialMutationError(
-                f"database apply stopped; {completed}/{total} verified applied; receipt {path}"
+                f"database apply stopped{reason}; {completed}/{total} verified applied; "
+                f"receipt {path}"
             ) from exc
     path = history.finalize(handle, "applied")
     return ApplyResult(receipt=handle.receipt, receipt_path=str(path))

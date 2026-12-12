@@ -2358,6 +2358,9 @@ def apply_command(
     unattended_account_email: str | None = None
     if unattended:
         try:
+            api = client.api if isinstance(client, DatabaseMarvinClient) else client
+            if isinstance(api, MarvinClient):
+                api.bind_unattended_apply()
             account = client.check_connection()
         except MarvinPilotError as exc:
             client.close()
