@@ -1192,7 +1192,10 @@ def recheck_operation(
     if isinstance(operation, (CompleteOperation, CreateOperation)):
         verify_echo_operation(operation, reader, now_ms=time.time_ns() // 1_000_000, applying=True)
     series = {}
-    if operation.target.type == "project" and operation.target.recurrence is not None:
+    if (
+        operation.target.type == "project"
+        and getattr(operation.target, "recurrence", None) is not None
+    ):
         series_id = operation.target.recurrence.seriesId
         series[series_id] = reader.get_doc(series_id)
     current = reader.get_doc(operation.target.id)
