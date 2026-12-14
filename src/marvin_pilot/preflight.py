@@ -560,6 +560,7 @@ def _verify_reference(
     reader: DocumentReader,
     cache: dict[str, dict[str, Any] | None],
     planned_creates: dict[str, CreateOperation],
+    destination: bool = False,
 ) -> _OperationWarning | None:
     if kind == "parent" and reference_id == "root":
         # Marvin's root is a sentinel, not a Categories document.
@@ -602,7 +603,7 @@ def _verify_reference(
         raise LivePreconditionError(
             f"operation {operation_id!r} references missing {kind} ID {reference_id!r}"
         )
-    if kind == "parent" and (_meaningful(document.get("deletedAt")) or document.get("_deleted")):
+    if destination and (_meaningful(document.get("deletedAt")) or document.get("_deleted")):
         raise LivePreconditionError(
             f"operation {operation_id!r} references deleted parent ID {reference_id!r}"
         )
@@ -634,6 +635,11 @@ def _verify_references(
     planned_creates: dict[str, CreateOperation],
 ) -> tuple[_OperationWarning, ...]:
     parents, labels, dependencies = _reference_hints(operation)
+    # Old references still get identity and hint checks, but may be soft-deleted.
+    # Compare IDs, not hints: a deleted label retained in a replacement is unsafe.
+    after = getattr(operation, "after", None)
+    destination_parent = getattr(after, "parent", None)
+    destination_labels = {item.id for item in getattr(after, "labels", None) or ()}
     seen: set[tuple[str, str, str | None]] = set()
     warnings: list[_OperationWarning] = []
     for parent in parents:
@@ -641,6 +647,8 @@ def _verify_references(
         if key not in seen:
             warning = _verify_reference(
                 kind="parent",
+                destination=destination_parent is not None
+                and parent["id"] == destination_parent.id,
                 reference_id=parent["id"],
                 title_hint=parent.get("title"),
                 operation_id=operation.operationId,
@@ -657,10 +665,9 @@ def _verify_references(
             if "labels" not in metadata_cache:
                 metadata_cache["labels"] = {item["_id"]: item for item in reader.get_labels()}
             label_document = metadata_cache["labels"].get(label["id"])
-            if (
-                label_document is None
-                or _meaningful(label_document.get("deletedAt"))
-                or label_document.get("_deleted")
+            if label_document is None or (
+                label["id"] in destination_labels
+                and (_meaningful(label_document.get("deletedAt")) or label_document.get("_deleted"))
             ):
                 raise LivePreconditionError(
                     f"operation {operation.operationId!r} references missing label ID "

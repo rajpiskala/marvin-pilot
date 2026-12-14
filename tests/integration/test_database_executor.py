@@ -759,6 +759,65 @@ def apply(plan, client, history, approve=lambda _: True):
     )
 
 
+@pytest.mark.parametrize(
+    ("field", "action"),
+    [
+        ("parent", "repair"),
+        ("parent", "assign"),
+        ("parent", "create"),
+        ("parent", "category"),
+        ("labels", "repair"),
+        ("labels", "assign"),
+        ("labels", "create"),
+        ("labels", "retain"),
+    ],
+)
+def test_stage_deleted_references(engine, tmp_path, monkeypatch, field, action):
+    server, client = engine
+    task = server.documents["task-0"]
+    if field == "parent":
+        add_project(server, "removed")
+        server.documents["removed"]["deletedAt"] = NOW
+        if action == "repair":
+            task["parentId"] = "removed"
+        after = {"parent": {"id": "unassigned" if action == "repair" else "removed"}}
+        if action == "category":
+            server.documents["removed"]["type"] = "category"
+    else:
+        if action in {"repair", "retain"}:
+            task["labelIds"] = ["removed"]
+        client.api.get_labels = lambda: [{"_id": "removed", "deletedAt": NOW}, {"_id": "good"}]
+        after = {"labels": [] if action == "repair" else [{"id": "removed"}, {"id": "good"}]}
+    if action == "create":
+        after["title"] = "Synthetic item"
+    plan = make_plan(
+        server,
+        [
+            {
+                "operationId": "check-reference",
+                "action": "create" if action == "create" else "update",
+                "target": {"type": "task"}
+                if action == "create"
+                else {"type": "task", "id": "task-0"},
+                "reason": "Check reference safety.",
+                "after": after,
+            }
+        ],
+    )
+    path = tmp_path / "locked.json"
+    path.write_bytes(canonical_plan_bytes(plan))
+    monkeypatch.setattr(cli, "_client_from_config", lambda *_: client)
+    monkeypatch.setattr(cli, "_load_config_or_fail", AppConfig)
+    monkeypatch.setattr(cli, "unix_milliseconds", lambda: NOW)
+    result = CliRunner().invoke(cli.app, ["--engine", "database", "stage", str(path)])
+    assert not server.batches
+    assert result.exit_code == (0 if action == "repair" else 5), result.output
+    assert json.loads(result.stdout)["ready"] == (action == "repair")
+    if action != "repair":
+        expected = "deleted parent ID" if field == "parent" else "missing label ID"
+        assert expected in result.stdout
+
+
 def test_one_hundred_updates_use_four_database_requests_and_keep_unknown_fields(engine, tmp_path):
     server, client = engine
     server.documents = CouchServer(100).documents
