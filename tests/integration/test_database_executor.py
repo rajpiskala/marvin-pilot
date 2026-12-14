@@ -143,16 +143,20 @@ def test_stage_locked_echo_preserves_review_digest(engine, tmp_path, monkeypatch
     assert not server.batches
 
 
-@pytest.mark.parametrize("case", ["stale", "existing", "api"])
+@pytest.mark.parametrize("case", ["stale", "existing", "api", "deleted-label"])
 def test_stage_echo_refuses_unverifiable_continuation(engine, tmp_path, monkeypatch, case):
     server, client = engine
-    draft, now = echo_draft(engine)
+    labels = (None, ["known-label"]) if case == "deleted-label" else (None, None)
+    draft, now = echo_draft(engine, labels=labels)
     monkeypatch.setattr(cli, "_load_config_or_fail", AppConfig)
     monkeypatch.setattr(cli, "unix_milliseconds", lambda: now)
     if case == "api":
         client = SimpleNamespace(
             check_connection=client.check_connection, get_doc=client.get_doc, close=lambda: None
         )
+    elif case == "deleted-label":
+        responses = iter([[{"_id": "known-label"}], [{"_id": "known-label", "deletedAt": now}]])
+        client.api.get_labels = lambda: next(responses)
     else:
         context = client.get_echo_context
 
@@ -184,7 +188,12 @@ def test_stage_echo_refuses_unverifiable_continuation(engine, tmp_path, monkeypa
         assert "DB engine" in payload["error"]
     else:
         assert payload["phases"][0]["live"]["errors"] > 0
-        assert ("echo-source-revision" if case == "stale" else "successor") in result.stdout
+        expected = {
+            "stale": "echo-source-revision",
+            "existing": "successor",
+            "deleted-label": "echo-successor-labels",
+        }
+        assert expected[case] in result.stdout
 
 
 @pytest.mark.parametrize("timestamp", ["present", "null", "missing"])

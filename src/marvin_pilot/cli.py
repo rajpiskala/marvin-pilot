@@ -660,6 +660,9 @@ def stage_command(
                         else SnapshotReader([], live=reader)
                     )
                     plan = prepare_draft(draft, snapshot, now_ms=unix_milliseconds())
+                    if any(getattr(op, "echoContinuation", None) for op in plan.operations):
+                        # Revalidate successor labels and documents independently of preparation.
+                        reader = _StageReader(client, verified_account=account)
                 results = [
                     validate_plan_live(
                         plan,
