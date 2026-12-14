@@ -198,6 +198,9 @@ def plan_description_payload(plan: ChangePlanV1) -> dict[str, Any]:
             "reason": operation.reason,
             "dependsOnOperations": operation.dependsOnOperations,
         }
+        continuation = getattr(operation, "echoContinuation", None)
+        if continuation is not None:
+            value["echoContinuation"] = continuation.model_dump(mode="json", exclude_none=True)
         if isinstance(operation, UpdateOperation):
             value["before"] = operation.before.model_dump(exclude_unset=True, mode="json")
             value["after"] = operation.after.model_dump(exclude_unset=True, mode="json")

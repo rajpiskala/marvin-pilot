@@ -8,14 +8,17 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from typer.testing import CliRunner
 
+import marvin_pilot.cli as cli
+from marvin_pilot.config import AppConfig
 from marvin_pilot.database import CouchDatabase, DatabaseCredentials, DatabaseMarvinClient
 from marvin_pilot.database_executor import database_batch_schedule, independent_batches
 from marvin_pilot.errors import LivePreconditionError, PartialMutationError, PlanSemanticError
 from marvin_pilot.executor import execute_apply
 from marvin_pilot.history import HistoryStore
 from marvin_pilot.marvin_client import RequestPacer
-from marvin_pilot.plan_io import canonical_plan_bytes, parse_plan_bytes
+from marvin_pilot.plan_io import canonical_plan_bytes, parse_plan_bytes, plan_digest
 from marvin_pilot.preflight import validate_plan_live
 from marvin_pilot.prepare import SnapshotReader, parse_draft_bytes, prepare_draft
 from marvin_pilot.reverter import execute_revert
@@ -23,8 +26,8 @@ from marvin_pilot.reverter import execute_revert
 NOW = 1_788_550_400_000
 
 
-def echo_plan(engine, *, timestamp="present", sections=(None, None), labels=(None, None)):
-    server, client = engine
+def echo_draft(engine, *, timestamp="present", sections=(None, None), labels=(None, None)):
+    server, _ = engine
     now = int(datetime(2026, 11, 21, 18, tzinfo=UTC).timestamp() * 1000)
     server.documents["source"] = {
         "_id": "source",
@@ -78,7 +81,180 @@ def echo_plan(engine, *, timestamp="present", sections=(None, None), labels=(Non
             }
         ).encode()
     )
-    return prepare_draft(draft, SnapshotReader([], live=client), now_ms=now), now
+    return draft, now
+
+
+def echo_plan(engine, **kwargs):
+    draft, now = echo_draft(engine, **kwargs)
+    return prepare_draft(draft, SnapshotReader([], live=engine[1]), now_ms=now), now
+
+
+@pytest.mark.parametrize("count", [1, 2])
+def test_stage_daily_echo(engine, tmp_path, monkeypatch, count):
+    server, client = engine
+    draft, now = echo_draft(engine, timestamp="missing")
+    raw = draft.model_dump(mode="json", exclude_unset=True)
+    if count == 2:
+        raw["operations"][0]["operationId"] = "a" * 80
+        server.documents["second"] = {
+            **server.documents["source"],
+            "_id": "second",
+            "recurringTaskId": "other",
+        }
+        server.documents["other"] = {**server.documents["series"], "_id": "other"}
+        second = deepcopy(raw["operations"][0])
+        second["operationId"] = "finish-second"
+        second["target"]["id"] = "second"
+        raw["operations"].append(second)
+    monkeypatch.setattr(cli, "_load_config_or_fail", AppConfig)
+    monkeypatch.setattr(cli, "_client_from_config", lambda *_: client)
+    monkeypatch.setattr(cli, "unix_milliseconds", lambda: now)
+    path = tmp_path / "locked.json"
+    result = CliRunner().invoke(
+        cli.app, ["--experimental-use-db", "stage", "-", "-o", str(path)], input=json.dumps(raw)
+    )
+    assert result.exit_code == 0, (result.output, result.exception)
+    payload = json.loads(result.stdout)
+    assert payload["ready"] and payload["phases"][0]["live"]["errors"] == 0
+    assert not payload["unattended"]["eligible"]
+    assert "echo continuation requires review" in str(payload["unattended"]["blockers"])
+    assert len(payload["review"]["operations"]) == count * 2
+    plan = parse_plan_bytes(path.read_bytes())
+    assert plan.expectedAccount == draft.expectedAccount
+    for entry, operation in zip(payload["review"]["operations"], plan.operations, strict=True):
+        assert entry["echoContinuation"] == operation.echoContinuation.model_dump(
+            mode="json", exclude_none=True
+        )
+    for source, successor in zip(plan.operations[::2], plan.operations[1::2], strict=True):
+        assert source.action == "complete" and successor.action == "create"
+        assert source.echoContinuation == successor.echoContinuation
+        assert successor.echoContinuation.sourceId == source.target.id
+        assert successor.after.scheduledDate == "2026-11-21"
+    assert not server.batches
+
+
+def test_stage_locked_echo_preserves_review_digest(engine, tmp_path, monkeypatch):
+    server, client = engine
+    plan, now = echo_plan(engine)
+    path = tmp_path / "locked.json"
+    path.write_bytes(canonical_plan_bytes(plan))
+    monkeypatch.setattr(cli, "_load_config_or_fail", AppConfig)
+    monkeypatch.setattr(cli, "_client_from_config", lambda *_: client)
+    monkeypatch.setattr(cli, "unix_milliseconds", lambda: now)
+    result = CliRunner().invoke(cli.app, ["--engine", "database", "stage", str(path)])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["digest"] == plan_digest(plan)
+    assert path.read_bytes() == canonical_plan_bytes(plan)
+    assert not server.batches
+
+
+@pytest.mark.parametrize("locked", [False, True])
+def test_stage_echo_rechecks_labels_for_successor(engine, tmp_path, monkeypatch, locked):
+    server, client = engine
+    client.api.get_labels = lambda: [{"_id": "known-label"}]
+    draft, now = echo_draft(engine, labels=(None, ["known-label"]))
+    monkeypatch.setattr(cli, "_load_config_or_fail", AppConfig)
+    monkeypatch.setattr(cli, "_client_from_config", lambda *_: client)
+    monkeypatch.setattr(cli, "unix_milliseconds", lambda: now)
+    path = tmp_path / "review.json"
+    if locked:
+        plan = prepare_draft(draft, SnapshotReader([], live=client), now_ms=now)
+        path.write_bytes(canonical_plan_bytes(plan))
+    responses = iter([[{"_id": "known-label"}]] * (1 if locked else 2) + [[]])
+    client.api.get_labels = lambda: next(responses)
+    args = [str(path)] if locked else ["-", "-o", str(path)]
+    result = CliRunner().invoke(
+        cli.app,
+        ["--engine", "database", "stage", *args],
+        input=None if locked else draft.model_dump_json(exclude_unset=True),
+    )
+    assert result.exit_code == 5, (result.output, result.exception)
+    assert not json.loads(result.stdout)["ready"] and "echo-successor-labels" in result.stdout
+    assert path.exists() == locked and not server.batches
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "stale",
+        "existing",
+        "api",
+        "deleted-label",
+        "title-only",
+        "invalid-zone",
+        "last-label",
+        "trashed-parent",
+    ],
+)
+def test_stage_echo_refuses_unverifiable_continuation(engine, tmp_path, monkeypatch, case):
+    server, client = engine
+    labels = (None, ["known-label"]) if case in {"deleted-label", "last-label"} else (None, None)
+    draft, now = echo_draft(engine, labels=labels)
+    monkeypatch.setattr(cli, "_load_config_or_fail", AppConfig)
+    monkeypatch.setattr(cli, "unix_milliseconds", lambda: now)
+    if case == "title-only":
+        draft.operations[0].target.id = None
+        draft.operations[0].target.title = "Old backup title"
+        monkeypatch.setattr(SnapshotReader, "resolve_unique", lambda *_: "source")
+    elif case == "invalid-zone":
+        draft.operations[0].echoTimezone = "America/Los_Angeles/"
+    elif case == "api":
+        client = SimpleNamespace(
+            check_connection=client.check_connection, get_doc=client.get_doc, close=lambda: None
+        )
+    elif case == "trashed-parent":
+        server.documents["source"]["parentId"] = "project"
+        server.documents["project"] = {
+            "_id": "project",
+            "_rev": "2-old",
+            "db": "Categories",
+            "type": "project",
+            "title": "Old project",
+            "deletedAt": now,
+        }
+    elif case in {"deleted-label", "last-label"}:
+        responses = iter([[{"_id": "known-label"}]] * (3 if case == "last-label" else 1))
+        client.api.get_labels = lambda: next(responses, [{"_id": "known-label", "deletedAt": now}])
+    else:
+        context = client.get_echo_context
+
+        def change_after_read(source_id, series_id):
+            result = context(source_id, series_id)
+            if case == "stale":
+                server.documents["source"]["_rev"] = "2-changed"
+            else:
+                server.documents["next"] = {
+                    **server.documents["source"],
+                    "_id": "next",
+                    "echoId": "source",
+                    "day": "2026-11-21",
+                }
+            return result
+
+        monkeypatch.setattr(client, "get_echo_context", change_after_read)
+    monkeypatch.setattr(cli, "_client_from_config", lambda *_: client)
+    path = tmp_path / "review.json"
+    result = CliRunner().invoke(
+        cli.app,
+        ["--engine", "api" if case == "api" else "database", "stage", "-", "-o", str(path)],
+        input=draft.model_dump_json(exclude_unset=True),
+    )
+    assert result.exit_code == 5, (result.output, result.exception)
+    payload = json.loads(result.stdout)
+    assert not payload["ready"] and not path.exists() and not server.batches
+    if case in {"api", "title-only", "invalid-zone"}:
+        message = {"api": "DB engine", "title-only": "target.id", "invalid-zone": "IANA timezone"}
+        assert message[case] in payload["error"]
+    else:
+        assert payload["phases"][0]["live"]["errors"] > 0
+        expected = {
+            "stale": "echo-source-revision",
+            "existing": "successor",
+            "deleted-label": "echo-successor-labels",
+            "last-label": "missing label ID",
+            "trashed-parent": "deleted parent ID",
+        }
+        assert expected[case] in result.stdout
 
 
 @pytest.mark.parametrize("timestamp", ["present", "null", "missing"])
@@ -581,6 +757,65 @@ def apply(plan, client, history, approve=lambda _: True):
         approve=approve,
         now_ms=lambda: NOW,
     )
+
+
+@pytest.mark.parametrize(
+    ("field", "action"),
+    [
+        ("parent", "repair"),
+        ("parent", "assign"),
+        ("parent", "create"),
+        ("parent", "category"),
+        ("labels", "repair"),
+        ("labels", "assign"),
+        ("labels", "create"),
+        ("labels", "retain"),
+    ],
+)
+def test_stage_deleted_references(engine, tmp_path, monkeypatch, field, action):
+    server, client = engine
+    task = server.documents["task-0"]
+    if field == "parent":
+        add_project(server, "removed")
+        server.documents["removed"]["deletedAt"] = NOW
+        if action == "repair":
+            task["parentId"] = "removed"
+        after = {"parent": {"id": "unassigned" if action == "repair" else "removed"}}
+        if action == "category":
+            server.documents["removed"]["type"] = "category"
+    else:
+        if action in {"repair", "retain"}:
+            task["labelIds"] = ["removed"]
+        client.api.get_labels = lambda: [{"_id": "removed", "deletedAt": NOW}, {"_id": "good"}]
+        after = {"labels": [] if action == "repair" else [{"id": "removed"}, {"id": "good"}]}
+    if action == "create":
+        after["title"] = "Synthetic item"
+    plan = make_plan(
+        server,
+        [
+            {
+                "operationId": "check-reference",
+                "action": "create" if action == "create" else "update",
+                "target": {"type": "task"}
+                if action == "create"
+                else {"type": "task", "id": "task-0"},
+                "reason": "Check reference safety.",
+                "after": after,
+            }
+        ],
+    )
+    path = tmp_path / "locked.json"
+    path.write_bytes(canonical_plan_bytes(plan))
+    monkeypatch.setattr(cli, "_client_from_config", lambda *_: client)
+    monkeypatch.setattr(cli, "_load_config_or_fail", AppConfig)
+    monkeypatch.setattr(cli, "unix_milliseconds", lambda: NOW)
+    result = CliRunner().invoke(cli.app, ["--engine", "database", "stage", str(path)])
+    assert not server.batches
+    assert result.exit_code == (0 if action == "repair" else 5), result.output
+    assert json.loads(result.stdout)["ready"] == (action == "repair")
+    if action != "repair":
+        expected = "deleted parent ID" if field == "parent" else "missing label ID"
+        assert expected in result.stdout
 
 
 def test_one_hundred_updates_use_four_database_requests_and_keep_unknown_fields(engine, tmp_path):

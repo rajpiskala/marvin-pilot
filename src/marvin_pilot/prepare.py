@@ -598,6 +598,11 @@ def prepare_draft(
             )
         else:
             if target_id is None:
+                if (
+                    draft_operation.action == "complete"
+                    and draft_operation.echoTimezone is not None
+                ):
+                    raise LivePreconditionError("echo completion requires an exact target.id")
                 if draft_operation.target.title is None:
                     raise PlanSemanticError(
                         f"operation {draft_operation.operationId!r} requires target.id or title"
@@ -712,8 +717,11 @@ def prepare_draft(
             )
             operation = operation.model_copy(update={"echoContinuation": link})
             operations.append(operation)
+            next_id = operation.operationId + "-next"
+            if len(next_id) > 80 or any(op.operationId == next_id for op in draft.operations):
+                next_id = f"next-{successor_id}"
             successor = CreateOperation(
-                operationId=operation.operationId + "-next",
+                operationId=next_id,
                 action="create",
                 target=NewItemTarget(type="task", id=successor_id),
                 reason="Create the reviewed next occurrence of this one-day echo.",
