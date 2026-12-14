@@ -602,6 +602,10 @@ def _verify_reference(
         raise LivePreconditionError(
             f"operation {operation_id!r} references missing {kind} ID {reference_id!r}"
         )
+    if kind == "parent" and (_meaningful(document.get("deletedAt")) or document.get("_deleted")):
+        raise LivePreconditionError(
+            f"operation {operation_id!r} references deleted parent ID {reference_id!r}"
+        )
     if kind == "parent" and (
         document.get("db") != "Categories"
         or document.get("type") not in {None, "category", "project"}
@@ -653,7 +657,11 @@ def _verify_references(
             if "labels" not in metadata_cache:
                 metadata_cache["labels"] = {item["_id"]: item for item in reader.get_labels()}
             label_document = metadata_cache["labels"].get(label["id"])
-            if label_document is None:
+            if (
+                label_document is None
+                or _meaningful(label_document.get("deletedAt"))
+                or label_document.get("_deleted")
+            ):
                 raise LivePreconditionError(
                     f"operation {operation.operationId!r} references missing label ID "
                     f"{label['id']!r}"

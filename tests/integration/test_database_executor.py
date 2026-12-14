@@ -95,6 +95,7 @@ def test_stage_daily_echo(engine, tmp_path, monkeypatch, count):
     draft, now = echo_draft(engine, timestamp="missing")
     raw = draft.model_dump(mode="json", exclude_unset=True)
     if count == 2:
+        raw["operations"][0]["operationId"] = "a" * 80
         server.documents["second"] = {
             **server.documents["source"],
             "_id": "second",
@@ -173,11 +174,21 @@ def test_stage_echo_rechecks_labels_for_successor(engine, tmp_path, monkeypatch,
 
 
 @pytest.mark.parametrize(
-    "case", ["stale", "existing", "api", "deleted-label", "title-only", "invalid-zone"]
+    "case",
+    [
+        "stale",
+        "existing",
+        "api",
+        "deleted-label",
+        "title-only",
+        "invalid-zone",
+        "last-label",
+        "trashed-parent",
+    ],
 )
 def test_stage_echo_refuses_unverifiable_continuation(engine, tmp_path, monkeypatch, case):
     server, client = engine
-    labels = (None, ["known-label"]) if case == "deleted-label" else (None, None)
+    labels = (None, ["known-label"]) if case in {"deleted-label", "last-label"} else (None, None)
     draft, now = echo_draft(engine, labels=labels)
     monkeypatch.setattr(cli, "_load_config_or_fail", AppConfig)
     monkeypatch.setattr(cli, "unix_milliseconds", lambda: now)
@@ -191,8 +202,18 @@ def test_stage_echo_refuses_unverifiable_continuation(engine, tmp_path, monkeypa
         client = SimpleNamespace(
             check_connection=client.check_connection, get_doc=client.get_doc, close=lambda: None
         )
-    elif case == "deleted-label":
-        responses = iter([[{"_id": "known-label"}]])
+    elif case == "trashed-parent":
+        server.documents["source"]["parentId"] = "project"
+        server.documents["project"] = {
+            "_id": "project",
+            "_rev": "2-old",
+            "db": "Categories",
+            "type": "project",
+            "title": "Old project",
+            "deletedAt": now,
+        }
+    elif case in {"deleted-label", "last-label"}:
+        responses = iter([[{"_id": "known-label"}]] * (3 if case == "last-label" else 1))
         client.api.get_labels = lambda: next(responses, [{"_id": "known-label", "deletedAt": now}])
     else:
         context = client.get_echo_context
@@ -230,6 +251,8 @@ def test_stage_echo_refuses_unverifiable_continuation(engine, tmp_path, monkeypa
             "stale": "echo-source-revision",
             "existing": "successor",
             "deleted-label": "echo-successor-labels",
+            "last-label": "missing label ID",
+            "trashed-parent": "deleted parent ID",
         }
         assert expected[case] in result.stdout
 
