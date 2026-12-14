@@ -8,14 +8,17 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from typer.testing import CliRunner
 
+import marvin_pilot.cli as cli
+from marvin_pilot.config import AppConfig
 from marvin_pilot.database import CouchDatabase, DatabaseCredentials, DatabaseMarvinClient
 from marvin_pilot.database_executor import database_batch_schedule, independent_batches
 from marvin_pilot.errors import LivePreconditionError, PartialMutationError, PlanSemanticError
 from marvin_pilot.executor import execute_apply
 from marvin_pilot.history import HistoryStore
 from marvin_pilot.marvin_client import RequestPacer
-from marvin_pilot.plan_io import canonical_plan_bytes, parse_plan_bytes
+from marvin_pilot.plan_io import canonical_plan_bytes, parse_plan_bytes, plan_digest
 from marvin_pilot.preflight import validate_plan_live
 from marvin_pilot.prepare import SnapshotReader, parse_draft_bytes, prepare_draft
 from marvin_pilot.reverter import execute_revert
@@ -23,8 +26,8 @@ from marvin_pilot.reverter import execute_revert
 NOW = 1_788_550_400_000
 
 
-def echo_plan(engine, *, timestamp="present", sections=(None, None), labels=(None, None)):
-    server, client = engine
+def echo_draft(engine, *, timestamp="present", sections=(None, None), labels=(None, None)):
+    server, _ = engine
     now = int(datetime(2026, 11, 21, 18, tzinfo=UTC).timestamp() * 1000)
     server.documents["source"] = {
         "_id": "source",
@@ -78,7 +81,110 @@ def echo_plan(engine, *, timestamp="present", sections=(None, None), labels=(Non
             }
         ).encode()
     )
-    return prepare_draft(draft, SnapshotReader([], live=client), now_ms=now), now
+    return draft, now
+
+
+def echo_plan(engine, **kwargs):
+    draft, now = echo_draft(engine, **kwargs)
+    return prepare_draft(draft, SnapshotReader([], live=engine[1]), now_ms=now), now
+
+
+@pytest.mark.parametrize("count", [1, 2])
+def test_stage_daily_echo(engine, tmp_path, monkeypatch, count):
+    server, client = engine
+    draft, now = echo_draft(engine, timestamp="missing")
+    raw = draft.model_dump(mode="json", exclude_unset=True)
+    if count == 2:
+        server.documents["second"] = {
+            **server.documents["source"],
+            "_id": "second",
+            "recurringTaskId": "other",
+        }
+        server.documents["other"] = {**server.documents["series"], "_id": "other"}
+        second = deepcopy(raw["operations"][0])
+        second["operationId"] = "finish-second"
+        second["target"]["id"] = "second"
+        raw["operations"].append(second)
+    monkeypatch.setattr(cli, "_load_config_or_fail", AppConfig)
+    monkeypatch.setattr(cli, "_client_from_config", lambda *_: client)
+    monkeypatch.setattr(cli, "unix_milliseconds", lambda: now)
+    path = tmp_path / "locked.json"
+    result = CliRunner().invoke(
+        cli.app, ["--experimental-use-db", "stage", "-", "-o", str(path)], input=json.dumps(raw)
+    )
+    assert result.exit_code == 0, (result.output, result.exception)
+    payload = json.loads(result.stdout)
+    assert payload["ready"] and payload["phases"][0]["live"]["errors"] == 0
+    assert not payload["unattended"]["eligible"]
+    assert "echo continuation requires review" in str(payload["unattended"]["blockers"])
+    assert len(payload["review"]["operations"]) == count * 2
+    plan = parse_plan_bytes(path.read_bytes())
+    assert plan.expectedAccount == draft.expectedAccount
+    for source, successor in zip(plan.operations[::2], plan.operations[1::2], strict=True):
+        assert source.action == "complete" and successor.action == "create"
+        assert source.echoContinuation == successor.echoContinuation
+        assert successor.echoContinuation.sourceId == source.target.id
+        assert successor.after.scheduledDate == "2026-11-21"
+    assert not server.batches
+
+
+def test_stage_locked_echo_preserves_review_digest(engine, tmp_path, monkeypatch):
+    server, client = engine
+    plan, now = echo_plan(engine)
+    path = tmp_path / "locked.json"
+    path.write_bytes(canonical_plan_bytes(plan))
+    monkeypatch.setattr(cli, "_load_config_or_fail", AppConfig)
+    monkeypatch.setattr(cli, "_client_from_config", lambda *_: client)
+    monkeypatch.setattr(cli, "unix_milliseconds", lambda: now)
+    result = CliRunner().invoke(cli.app, ["--engine", "database", "stage", str(path)])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["digest"] == plan_digest(plan)
+    assert path.read_bytes() == canonical_plan_bytes(plan)
+    assert not server.batches
+
+
+@pytest.mark.parametrize("case", ["stale", "existing", "api"])
+def test_stage_echo_refuses_unverifiable_continuation(engine, tmp_path, monkeypatch, case):
+    server, client = engine
+    draft, now = echo_draft(engine)
+    monkeypatch.setattr(cli, "_load_config_or_fail", AppConfig)
+    monkeypatch.setattr(cli, "unix_milliseconds", lambda: now)
+    if case == "api":
+        client = SimpleNamespace(
+            check_connection=client.check_connection, get_doc=client.get_doc, close=lambda: None
+        )
+    else:
+        context = client.get_echo_context
+
+        def change_after_read(source_id, series_id):
+            result = context(source_id, series_id)
+            if case == "stale":
+                server.documents["source"]["_rev"] = "2-changed"
+            else:
+                server.documents["next"] = {
+                    **server.documents["source"],
+                    "_id": "next",
+                    "echoId": "source",
+                    "day": "2026-11-21",
+                }
+            return result
+
+        monkeypatch.setattr(client, "get_echo_context", change_after_read)
+    monkeypatch.setattr(cli, "_client_from_config", lambda *_: client)
+    path = tmp_path / "review.json"
+    result = CliRunner().invoke(
+        cli.app,
+        ["--engine", "api" if case == "api" else "database", "stage", "-", "-o", str(path)],
+        input=draft.model_dump_json(exclude_unset=True),
+    )
+    assert result.exit_code == 5, (result.output, result.exception)
+    payload = json.loads(result.stdout)
+    assert not payload["ready"] and not path.exists() and not server.batches
+    if case == "api":
+        assert "DB engine" in payload["error"]
+    else:
+        assert payload["phases"][0]["live"]["errors"] > 0
+        assert ("echo-source-revision" if case == "stale" else "successor") in result.stdout
 
 
 @pytest.mark.parametrize("timestamp", ["present", "null", "missing"])

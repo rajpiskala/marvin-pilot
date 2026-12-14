@@ -411,6 +411,17 @@ def _format_description(
     return json.dumps(plan_description_payload(plan), ensure_ascii=False, indent=2) + "\n"
 
 
+class _StageReader(ProjectedReader):
+    """A single plan can check live echo state without projecting earlier phases."""
+
+    def get_echo_context(self, source_id: str, series_id: str):
+        # Never cache this read: validation must catch changes since draft preparation.
+        context = getattr(self.reader, "get_echo_context", None)
+        if not callable(context):
+            raise LivePreconditionError("staging an echo continuation requires the DB engine")
+        return context(source_id, series_id)
+
+
 def _validate_plan_set_live(
     loaded: LoadedPlanSet,
     client: MarvinClient,
@@ -630,7 +641,7 @@ def stage_command(
                 digest = plan_set_digest(loaded)
                 checked_plan = combined_preview_plan(loaded)
             else:
-                reader = ProjectedReader(client)
+                reader = _StageReader(client)
                 if draft is not None:
                     preverified = getattr(client, "check_preflight_account", None)
                     account = preverified() if callable(preverified) else client.check_connection()
@@ -642,7 +653,7 @@ def stage_command(
                         raise LivePreconditionError(
                             "stage draft account does not match live account"
                         )
-                    reader = ProjectedReader(client, verified_account=account)
+                    reader = _StageReader(client, verified_account=account)
                     snapshot = (
                         backup_snapshot_reader(backup, live=reader)
                         if backup is not None
