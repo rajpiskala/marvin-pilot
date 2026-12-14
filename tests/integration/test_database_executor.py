@@ -120,6 +120,10 @@ def test_stage_daily_echo(engine, tmp_path, monkeypatch, count):
     assert len(payload["review"]["operations"]) == count * 2
     plan = parse_plan_bytes(path.read_bytes())
     assert plan.expectedAccount == draft.expectedAccount
+    for entry, operation in zip(payload["review"]["operations"], plan.operations, strict=True):
+        assert entry["echoContinuation"] == operation.echoContinuation.model_dump(
+            mode="json", exclude_none=True
+        )
     for source, successor in zip(plan.operations[::2], plan.operations[1::2], strict=True):
         assert source.action == "complete" and successor.action == "create"
         assert source.echoContinuation == successor.echoContinuation
@@ -143,6 +147,31 @@ def test_stage_locked_echo_preserves_review_digest(engine, tmp_path, monkeypatch
     assert not server.batches
 
 
+@pytest.mark.parametrize("locked", [False, True])
+def test_stage_echo_rechecks_labels_for_successor(engine, tmp_path, monkeypatch, locked):
+    server, client = engine
+    client.api.get_labels = lambda: [{"_id": "known-label"}]
+    draft, now = echo_draft(engine, labels=(None, ["known-label"]))
+    monkeypatch.setattr(cli, "_load_config_or_fail", AppConfig)
+    monkeypatch.setattr(cli, "_client_from_config", lambda *_: client)
+    monkeypatch.setattr(cli, "unix_milliseconds", lambda: now)
+    path = tmp_path / "review.json"
+    if locked:
+        plan = prepare_draft(draft, SnapshotReader([], live=client), now_ms=now)
+        path.write_bytes(canonical_plan_bytes(plan))
+    responses = iter([[{"_id": "known-label"}]] * (1 if locked else 2) + [[]])
+    client.api.get_labels = lambda: next(responses)
+    args = [str(path)] if locked else ["-", "-o", str(path)]
+    result = CliRunner().invoke(
+        cli.app,
+        ["--engine", "database", "stage", *args],
+        input=None if locked else draft.model_dump_json(exclude_unset=True),
+    )
+    assert result.exit_code == 5, (result.output, result.exception)
+    assert not json.loads(result.stdout)["ready"] and "echo-successor-labels" in result.stdout
+    assert path.exists() == locked and not server.batches
+
+
 @pytest.mark.parametrize(
     "case", ["stale", "existing", "api", "deleted-label", "title-only", "invalid-zone"]
 )
@@ -163,8 +192,8 @@ def test_stage_echo_refuses_unverifiable_continuation(engine, tmp_path, monkeypa
             check_connection=client.check_connection, get_doc=client.get_doc, close=lambda: None
         )
     elif case == "deleted-label":
-        responses = iter([[{"_id": "known-label"}], [{"_id": "known-label", "deletedAt": now}]])
-        client.api.get_labels = lambda: next(responses)
+        responses = iter([[{"_id": "known-label"}]])
+        client.api.get_labels = lambda: next(responses, [{"_id": "known-label", "deletedAt": now}])
     else:
         context = client.get_echo_context
 
