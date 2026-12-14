@@ -105,7 +105,7 @@ def forecast_daily_echo(
 def echo_day(timezone: str, now_ms: int, completed_at: str) -> date:
     try:
         local = ZoneInfo(timezone)
-    except ZoneInfoNotFoundError as exc:
+    except (ZoneInfoNotFoundError, ValueError) as exc:
         raise LivePreconditionError("echo continuation requires a valid IANA timezone") from exc
     instant = datetime.fromisoformat(completed_at.replace("Z", "+00:00"))
     if instant.astimezone(local).date().isoformat() != completion_local_date(completed_at):

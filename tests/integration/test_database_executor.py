@@ -143,14 +143,22 @@ def test_stage_locked_echo_preserves_review_digest(engine, tmp_path, monkeypatch
     assert not server.batches
 
 
-@pytest.mark.parametrize("case", ["stale", "existing", "api", "deleted-label"])
+@pytest.mark.parametrize(
+    "case", ["stale", "existing", "api", "deleted-label", "title-only", "invalid-zone"]
+)
 def test_stage_echo_refuses_unverifiable_continuation(engine, tmp_path, monkeypatch, case):
     server, client = engine
     labels = (None, ["known-label"]) if case == "deleted-label" else (None, None)
     draft, now = echo_draft(engine, labels=labels)
     monkeypatch.setattr(cli, "_load_config_or_fail", AppConfig)
     monkeypatch.setattr(cli, "unix_milliseconds", lambda: now)
-    if case == "api":
+    if case == "title-only":
+        draft.operations[0].target.id = None
+        draft.operations[0].target.title = "Old backup title"
+        monkeypatch.setattr(SnapshotReader, "resolve_unique", lambda *_: "source")
+    elif case == "invalid-zone":
+        draft.operations[0].echoTimezone = "America/Los_Angeles/"
+    elif case == "api":
         client = SimpleNamespace(
             check_connection=client.check_connection, get_doc=client.get_doc, close=lambda: None
         )
@@ -184,8 +192,9 @@ def test_stage_echo_refuses_unverifiable_continuation(engine, tmp_path, monkeypa
     assert result.exit_code == 5, (result.output, result.exception)
     payload = json.loads(result.stdout)
     assert not payload["ready"] and not path.exists() and not server.batches
-    if case == "api":
-        assert "DB engine" in payload["error"]
+    if case in {"api", "title-only", "invalid-zone"}:
+        message = {"api": "DB engine", "title-only": "target.id", "invalid-zone": "IANA timezone"}
+        assert message[case] in payload["error"]
     else:
         assert payload["phases"][0]["live"]["errors"] > 0
         expected = {

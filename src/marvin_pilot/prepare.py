@@ -598,6 +598,11 @@ def prepare_draft(
             )
         else:
             if target_id is None:
+                if (
+                    draft_operation.action == "complete"
+                    and draft_operation.echoTimezone is not None
+                ):
+                    raise LivePreconditionError("echo completion requires an exact target.id")
                 if draft_operation.target.title is None:
                     raise PlanSemanticError(
                         f"operation {draft_operation.operationId!r} requires target.id or title"
