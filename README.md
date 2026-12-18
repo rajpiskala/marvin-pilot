@@ -150,6 +150,8 @@ approval policy and write recovery receipts. A database error never triggers a r
 
 The database engine also supports [reviewed one-day echo completion](https://github.com/rajpiskala/marvin-pilot/blob/main/docs/reference.md#experimental-one-day-echo-completion):
 Pilot previews both the historical completion and the next occurrence before writing either.
+Already using unattended mode? These pairs can share a plan with ordinary tasks. See
+[daily echo unattended safeguards](https://github.com/rajpiskala/marvin-pilot/blob/main/docs/reference.md#experimental-one-day-echo-completion).
 
 ## 🛡️ Safety at a glance
 

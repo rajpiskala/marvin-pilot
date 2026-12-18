@@ -106,7 +106,14 @@ def test_stage_daily_echo(engine, tmp_path, monkeypatch, count):
         second["operationId"] = "finish-second"
         second["target"]["id"] = "second"
         raw["operations"].append(second)
-    monkeypatch.setattr(cli, "_load_config_or_fail", AppConfig)
+    config = AppConfig(
+        unattended_enabled=True,
+        unattended_account_user_id="123456",
+        history_dir=str(tmp_path / "history"),
+        unattended_max_impact=count * 2,
+    )
+    monkeypatch.setattr(cli, "_load_config_or_fail", lambda: config)
+    monkeypatch.setattr(client, "close", lambda: None)
     monkeypatch.setattr(cli, "_client_from_config", lambda *_: client)
     monkeypatch.setattr(cli, "unix_milliseconds", lambda: now)
     path = tmp_path / "locked.json"
@@ -116,8 +123,7 @@ def test_stage_daily_echo(engine, tmp_path, monkeypatch, count):
     assert result.exit_code == 0, (result.output, result.exception)
     payload = json.loads(result.stdout)
     assert payload["ready"] and payload["phases"][0]["live"]["errors"] == 0
-    assert not payload["unattended"]["eligible"]
-    assert "echo continuation requires review" in str(payload["unattended"]["blockers"])
+    assert payload["unattended"]["eligible"]
     assert len(payload["review"]["operations"]) == count * 2
     plan = parse_plan_bytes(path.read_bytes())
     assert plan.expectedAccount == draft.expectedAccount
@@ -131,6 +137,255 @@ def test_stage_daily_echo(engine, tmp_path, monkeypatch, count):
         assert successor.echoContinuation.sourceId == source.target.id
         assert successor.after.scheduledDate == "2026-11-21"
     assert not server.batches
+
+    runner = CliRunner()
+    staged = runner.invoke(cli.app, ["stage", str(path)])
+    review = json.loads(staged.stdout)
+    assert review["unattended"]["eligible"]
+    assert review["unattended"]["impact"] == count * 2
+    args = ["apply", "--unattended", str(path)]
+
+    def frozen_apply(*a, **kw):
+        return execute_apply(
+            *a, **kw, now_ms=lambda: now, wall_clock=lambda: datetime.fromtimestamp(now / 1000, UTC)
+        )
+
+    monkeypatch.setattr(cli, "execute_apply", frozen_apply)
+    monkeypatch.setattr("marvin_pilot.preflight.time.time_ns", lambda: now * 1_000_000)
+    assert "--require-digest" in runner.invoke(cli.app, args).output
+    assert (
+        "differs"
+        in runner.invoke(cli.app, [*args, "--require-digest", "sha256:" + "0" * 64]).output
+    )
+    args += ["--require-digest", review["digest"]]
+    for limits in (
+        {"strict_concurrency": False},
+        {"unattended_max_impact": 1},
+        {"unattended_enabled": False},
+    ):
+        with monkeypatch.context() as patch:
+            limited = config.model_copy(update=limits)
+            patch.setattr(cli, "_load_config_or_fail", lambda cfg=limited: cfg)
+            limited_stage = json.loads(runner.invoke(cli.app, ["stage", str(path)]).stdout)
+            assert limited_stage["ready"] and not limited_stage["unattended"]["eligible"]
+            assert runner.invoke(cli.app, args).exit_code == PlanSemanticError.exit_code
+    with monkeypatch.context() as patch:
+        patch.setattr(cli, "_client_from_config", lambda *_: client.api)
+        assert "requires the database engine" in runner.invoke(cli.app, args).output
+    server.documents["source"]["_rev"] = "2-stale"
+    assert runner.invoke(cli.app, args).exit_code == LivePreconditionError.exit_code
+    server.documents["source"]["_rev"] = "1-source"
+    assert not server.batches
+    applied = runner.invoke(cli.app, args)
+    assert applied.exit_code == 0, (applied.stderr, applied.exception)
+    assert len(list((tmp_path / "history").glob("applied-*.json"))) == 1
+    for source in plan.operations[::2]:
+        assert server.documents[source.target.id]["done"]
+        assert server.documents[source.echoContinuation.successorId]["echoId"] == source.target.id
+
+
+@pytest.mark.parametrize("case", ["legacy", "over-limit", "subtask", "success", "conflict"])
+def test_unattended_mixed_echo(engine, tmp_path, monkeypatch, case):
+    server, client = engine
+    draft, now = echo_draft(engine)
+    raw = draft.model_dump(mode="json", exclude_unset=True)
+    raw["operations"].append(
+        {
+            "operationId": "unrelated",
+            "action": "create",
+            "target": {"type": "task"},
+            "after": {"title": "Ordinary task"},
+            "reason": "Test mixed plan.",
+        }
+    )
+    if case == "subtask":
+        raw["operations"][-1]["after"]["subtasks"] = [{"id": "step", "title": "First step"}]
+    plan = prepare_draft(
+        parse_draft_bytes(json.dumps(raw).encode()), SnapshotReader([], live=client), now_ms=now
+    )
+    value = json.loads(canonical_plan_bytes(plan))
+    if case == "legacy":
+        for op in value["operations"][:2]:
+            op["echoContinuation"].pop("sourceRevision")
+    path = tmp_path / "locked.json"
+    path.write_text(json.dumps(value), encoding="utf-8")
+    config = AppConfig(
+        unattended_enabled=True,
+        unattended_account_user_id="123456",
+        history_dir=str(tmp_path / "history"),
+        unattended_max_impact=2 if case == "over-limit" else 3,
+    )
+    monkeypatch.setattr(cli, "_load_config_or_fail", lambda: config)
+    monkeypatch.setattr(cli, "_client_from_config", lambda *_: client)
+    monkeypatch.setattr(cli, "unix_milliseconds", lambda: now)
+    monkeypatch.setattr(client, "close", lambda: None)
+    monkeypatch.setattr("marvin_pilot.preflight.time.time_ns", lambda: now * 1_000_000)
+
+    def frozen_apply(*a, **kw):
+        return execute_apply(
+            *a, **kw, now_ms=lambda: now, wall_clock=lambda: datetime.fromtimestamp(now / 1000, UTC)
+        )
+
+    monkeypatch.setattr(cli, "execute_apply", frozen_apply)
+    runner = CliRunner()
+    staged = runner.invoke(cli.app, ["stage", str(path)])
+    assert staged.exit_code == 0, staged.output
+    payload = json.loads(staged.stdout)
+    assert payload["ready"] and payload["unattended"]["impact"] == (4 if case == "subtask" else 3)
+    ordinary = plan.operations[-1].target.id
+    if case == "conflict":
+        server.conflict = ordinary
+    args = ["apply", "--unattended", "--require-digest", payload["digest"], str(path)]
+    result = runner.invoke(cli.app, args)
+    if case in {"legacy", "over-limit", "subtask"}:
+        assert not payload["unattended"]["eligible"]
+        assert result.exit_code == PlanSemanticError.exit_code
+        if case == "legacy":
+            assert "exact source revision" in result.output
+        assert not server.batches
+        return
+    assert payload["unattended"]["eligible"]
+    assert server.documents["source"]["done"]
+    assert server.documents[plan.operations[1].target.id]["echoId"] == "source"
+    assert (ordinary in server.documents) == (case == "success")
+    if case == "conflict":
+        assert result.exit_code == PartialMutationError.exit_code
+        assert list((tmp_path / "history").glob("partial-*.json"))
+        writes = len(server.batches)
+        replay = runner.invoke(cli.app, args)
+        assert replay.exit_code == PlanSemanticError.exit_code
+        assert "already recorded as 'partial'" in replay.output
+        assert len(server.batches) == writes
+    else:
+        assert result.exit_code == 0
+
+
+@pytest.mark.parametrize(
+    "race",
+    [
+        "before-completion",
+        "before-create",
+        "source-edit",
+        "during-insert",
+        "late-edit",
+        "parent-conflict",
+    ],
+)
+def test_echo_rechecks_before_each_write(engine, tmp_path, monkeypatch, race):
+    server, client = engine
+    draft, now = echo_draft(engine)
+    server.documents["source"]["parentId"] = "parent"
+    server.documents["parent"] = {
+        "db": "Categories",
+        "type": "project",
+        "title": "Parent",
+        "_id": "parent",
+        "_rev": "1-parent",
+    }
+    plan = prepare_draft(draft, SnapshotReader([], live=client), now_ms=now)
+    monkeypatch.setattr("marvin_pilot.preflight.time.time_ns", lambda: now * 1_000_000)
+    prefetch = client.prefetch_operations
+    approved = False
+
+    def approve(_):
+        nonlocal approved
+        approved = True
+        return True
+
+    def intervene(operations):
+        prefetch(operations)
+        if race in {"late-edit", "parent-conflict"}:
+            return
+        if approved and (operations[0].action == "complete") == (race == "before-completion"):
+            if race == "source-edit":
+                server.documents["source"].update(_rev="3-edit", title="Concurrent rename")
+            elif race == "during-insert":
+                server.after_write = lambda db: db.documents["parent"].update(
+                    _rev="2-trash", deletedAt=now
+                )
+            else:
+                server.documents["parent"].update(_rev="2-trash", deletedAt=now)
+
+    monkeypatch.setattr(client, "prefetch_operations", intervene)
+    get_context = client.get_echo_context
+
+    def change_after_context(*args):
+        context = get_context(*args)
+        if approved and len(server.batches) == 1:
+            if race == "late-edit":
+                server.documents["source"].update(_rev="3-edit", title="Late rename")
+            elif race == "parent-conflict":
+                server.documents["parent"]["_conflicts"] = ["1-other"]
+        return context
+
+    monkeypatch.setattr(client, "get_echo_context", change_after_context)
+    with pytest.raises(PartialMutationError):
+        execute_apply(
+            plan,
+            canonical_plan_bytes(plan),
+            client=client,
+            history=HistoryStore(tmp_path / "history"),
+            approve=approve,
+            now_ms=lambda: now,
+            wall_clock=lambda: datetime.fromtimestamp(now / 1000, UTC),
+        )
+    if race == "during-insert":
+        assert plan.operations[1].target.id in server.documents
+        partial = next((tmp_path / "history").glob("partial-*.json"))
+        assert HistoryStore(partial.parent).load(partial).operations[1].status == "unknown"
+        return
+    assert len(server.batches) == (0 if race == "before-completion" else 1)
+    assert plan.operations[1].target.id not in server.documents
+
+
+@pytest.mark.parametrize("change", ["rtAllPaused", "rtPaused.series", "template", "post-insert"])
+@pytest.mark.parametrize("phase", [0, 1])
+def test_echo_boundary_reads(engine, tmp_path, monkeypatch, change, phase):
+    server, client = engine
+    draft, now = echo_draft(engine)
+    server.documents["source"]["parentId"] = "parent"
+    server.documents["parent"] = {
+        "_id": "parent",
+        "db": "Categories",
+        "_rev": "1-parent",
+        "type": "project",
+        "title": "Parent",
+    }
+    plan = prepare_draft(draft, SnapshotReader([], live=client), now_ms=now)
+    monkeypatch.setattr("marvin_pilot.preflight.time.time_ns", lambda: now * 1_000_000)
+    read = client.get_echo_documents
+
+    def change_at_boundary(source, series, extra_ids=()):
+        if "parent" in extra_ids and len(server.batches) == phase:
+            if change == "template":
+                server.documents["series"]["_rev"] = "2-changed"
+            elif change != "post-insert":
+                server.documents[change] = {
+                    "_id": change,
+                    "_rev": "1-pause",
+                    "db": "ProfileItems",
+                    "val": True,
+                }
+        if change == "post-insert" and len(server.batches) == 2:
+            if phase:
+                server.documents["parent"]["deletedAt"] = now
+            else:
+                server.documents[plan.operations[1].target.id]["_rev"] = "3-edited"
+        return read(source, series, extra_ids)
+
+    monkeypatch.setattr(client, "get_echo_documents", change_at_boundary)
+    with pytest.raises(PartialMutationError):
+        execute_apply(
+            plan,
+            canonical_plan_bytes(plan),
+            client=client,
+            history=HistoryStore(tmp_path / "history"),
+            approve=lambda _: True,
+            now_ms=lambda: now,
+            wall_clock=lambda: datetime.fromtimestamp(now / 1000, UTC),
+        )
+    assert len(server.batches) == (2 if change == "post-insert" else phase)
+    assert not list((tmp_path / "history").glob("applied-*.json"))
 
 
 def test_stage_locked_echo_preserves_review_digest(engine, tmp_path, monkeypatch):

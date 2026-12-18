@@ -54,13 +54,25 @@ def _subtask_impact(checked: PreflightOperation) -> int:
     return len(live_ids | _subtask_ids(after["subtasks"]))
 
 
-def unattended_plan_blockers(plan: ChangePlanV1) -> tuple[str, ...]:
+def unattended_plan_blockers(
+    plan: ChangePlanV1, *, allow_daily_echo: bool = False
+) -> tuple[str, ...]:
     """Identify operation types whose effect is not safely bounded by explicit item count."""
 
     blockers: list[str] = []
+    # plan_io already enforces adjacent, disjoint completion/create pairs.
     for operation in plan.operations:
-        if getattr(operation, "echoContinuation", None) is not None:
-            blockers.append(f"[{operation.operationId}] echo continuation requires review")
+        link = getattr(operation, "echoContinuation", None)
+        if link is not None:
+            if not allow_daily_echo:
+                blockers.append(
+                    f"[{operation.operationId}] daily echo requires a single plan, "
+                    "strict concurrency and the database engine"
+                )
+            elif not link.sourceRevision:
+                blockers.append(
+                    f"[{operation.operationId}] daily echo requires an exact source revision"
+                )
         if operation.target.type == "recurringTask":
             blockers.append(
                 f"[{operation.operationId}] targets a recurring-task series; series changes "
@@ -84,7 +96,9 @@ def blocked_unattended_error(blockers: tuple[str, ...]) -> PlanSemanticError:
     return PlanSemanticError("unattended apply requires interactive review:\n" + details)
 
 
-def assess_unattended(preflight: PreflightResult) -> UnattendedAssessment:
+def assess_unattended(
+    preflight: PreflightResult, *, allow_daily_echo: bool = False
+) -> UnattendedAssessment:
     """Measure explicit document/subtask impact and identify unbounded container actions."""
 
     impact = len(preflight.operations)
@@ -92,14 +106,16 @@ def assess_unattended(preflight: PreflightResult) -> UnattendedAssessment:
         impact += _subtask_impact(checked)
     return UnattendedAssessment(
         impact=impact,
-        blockers=unattended_plan_blockers(preflight.plan),
+        blockers=unattended_plan_blockers(preflight.plan, allow_daily_echo=allow_daily_echo),
     )
 
 
-def enforce_unattended(preflight: PreflightResult, *, max_impact: int) -> UnattendedAssessment:
+def enforce_unattended(
+    preflight: PreflightResult, *, max_impact: int, allow_daily_echo: bool = False
+) -> UnattendedAssessment:
     """Fail closed when a preflight result exceeds its human-configured policy."""
 
-    assessment = assess_unattended(preflight)
+    assessment = assess_unattended(preflight, allow_daily_echo=allow_daily_echo)
     if assessment.blockers:
         raise blocked_unattended_error(assessment.blockers)
     if assessment.impact > max_impact:

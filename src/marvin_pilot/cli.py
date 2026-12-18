@@ -680,6 +680,7 @@ def stage_command(
                 description=description,
                 digest=digest,
                 path=output or Path(source_path),
+                single_plan=loaded is None,
                 config=config,
                 database=bool(getattr(client, "experimental_database", False)),
             )
@@ -700,11 +701,16 @@ def stage_command(
 
 
 def _staged_review_payload(
-    *, plan, results, description, digest, path, config, database
+    *, plan, results, description, digest, path, config, database, single_plan
 ) -> dict[str, object]:
     complete = all(result.valid for result in results)
     valid = complete and len(plan.operations) <= config.max_operations
-    blockers = list(unattended_plan_blockers(plan))
+    blockers = list(
+        unattended_plan_blockers(
+            plan,
+            allow_daily_echo=single_plan and database and config.strict_concurrency,
+        )
+    )
     if not config.unattended_enabled:
         blockers.append("unattended apply is disabled")
     elif plan.expectedAccount.userId != config.unattended_account_user_id:
@@ -2416,7 +2422,8 @@ def apply_command(
             "--unattended",
             help=(
                 "Apply without a terminal or prompt only when the account-pinned local policy "
-                "is enabled and this plan is within its impact limit."
+                "is enabled and this plan is within its impact limit. Daily echo also requires "
+                "a single strict database plan and --require-digest."
             ),
         ),
     ] = False,
@@ -2466,9 +2473,16 @@ def apply_command(
             )
         )
     if unattended:
-        blockers = unattended_plan_blockers(plan)
+        blockers = unattended_plan_blockers(
+            plan,
+            allow_daily_echo=config.strict_concurrency,
+        )
         if blockers:
             _fail(blocked_unattended_error(blockers))
+        if require_digest is None and any(
+            getattr(op, "echoContinuation", None) for op in plan.operations
+        ):
+            _fail(PlanSemanticError("unattended daily echo requires --require-digest from stage"))
         if len(plan.operations) > config.unattended_max_impact:
             _fail(
                 PlanSemanticError(
@@ -2494,6 +2508,11 @@ def apply_command(
     client = _client_from_config(config, full_access_key_file)
     unattended_account_email: str | None = None
     if unattended:
+        if not isinstance(client, DatabaseMarvinClient) and any(
+            getattr(op, "echoContinuation", None) for op in plan.operations
+        ):
+            client.close()
+            _fail(PlanSemanticError("unattended daily echo requires the database engine"))
         try:
             api = client.api if isinstance(client, DatabaseMarvinClient) else client
             if isinstance(api, MarvinClient):
@@ -2520,11 +2539,17 @@ def apply_command(
     def approve(result) -> bool:
         nonlocal apply_display
         preflight_display.stop()
-        assessment = assess_unattended(result)
+        assessment = assess_unattended(
+            result,
+            allow_daily_echo=config.strict_concurrency and isinstance(client, DatabaseMarvinClient),
+        )
         if unattended:
             assessment = enforce_unattended(
                 result,
                 max_impact=config.unattended_max_impact,
+                allow_daily_echo=config.strict_concurrency
+                and isinstance(client, DatabaseMarvinClient)
+                and require_digest is not None,
             )
         console.print(render_live_preflight_terminal(result, encoding=console.encoding or "utf-8"))
         execution_notes = Text()
@@ -3276,6 +3301,10 @@ def config_unattended_enable(
         "Unattended apply retains full live preflight, concurrency checks, durable receipts, "
         "and write verification. Project Trash and recurring-series changes remain interactive."
     )
+    console.print(
+        "Includes daily echo: completing a task creates its next occurrence. "
+        "Two writes per pair; partial failure may require manual recovery."
+    )
     try:
         approved = confirm_unattended_enable(account.account_email, max_impact)
     except MarvinPilotError as exc:
@@ -3330,6 +3359,7 @@ def config_unattended_show() -> None:
     config = _load_config_or_fail()
     typer.echo(f"Enabled: {'yes' if config.unattended_enabled else 'no'}")
     typer.echo(f"Maximum impact: {config.unattended_max_impact}")
+    typer.echo("Daily echo requires a single strict database plan and --require-digest.")
     account_id = config.unattended_account_user_id or "not pinned"
     typer.echo(f"Account user ID: {account_id}")
 

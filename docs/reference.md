@@ -946,7 +946,7 @@ operations before applying with the same engine.
 
 The first version supports only an unpaused one-day series without an existing successor,
 weekday/end-date restrictions, or unsupported coupled fields. It does not support echo Trash,
-history-only completion, or unattended apply. It pins the occurrence's database revision even
+or history-only completion. It pins the occurrence's database revision even
 when Marvin provides no `updatedAt`, and rechecks the live series and successor state before
 each write. Re-prepare if the plan crosses a local day boundary. A fully applied pair
 can be reverted together from its receipt, with the successor removed first; do not blindly
@@ -954,6 +954,25 @@ retry after a partial apply. If a partial revert receipt verifies that the succe
 was removed but the original was not reopened, use `revert` on the original apply
 receipt with `--only <completion-operation-id>`. Pilot checks the prior revert,
 deletion tombstone, original revision and absence of other successors first.
+
+The existing unattended switch includes daily echo pairs, including for accounts
+that enabled it before this change. No separate opt-in is needed. If unattended mode
+is off, a human must first enable it for the verified account and choose a limit:
+
+```console
+marvin-pilot config unattended enable --max-impact 10
+marvin-pilot --engine database stage draft.json --output plan.json
+```
+
+Check `ready` and `unattended.eligible`, review both operations per pair and get approval
+for that exact plan. Then use `marvin-pilot --engine database apply --unattended --require-digest DIGEST plan.json`
+with the digest returned by stage. The digest checks plan identity, not chat consent.
+Use one strict-concurrency database plan, not a plan set. Each revision-locked pair
+can accompany ordinary eligible changes and costs two impact slots in addition to
+their impact. Series edits and container deletion still require interactive review.
+Writes are not atomic: stop and inspect the receipt on failure rather than retrying.
+Use `marvin-pilot config unattended disable` to require interactive review again.
+
 Any subsequent edit to the original, even an automated title prefix, blocks paired
 undo. Inspect the receipt and current records before planning a correction.
 

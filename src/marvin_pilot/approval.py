@@ -124,7 +124,8 @@ def confirm_unattended_enable(
         if output_stream is None:
             output_stream = sys.stderr
         prompt = (
-            f"Enable unattended apply for {account_email} with maximum impact "
+            "Enable unattended apply including daily echo completions and successor creation "
+            f"for {account_email} with maximum impact "
             f"{max_impact}? [y = enable, n = cancel] "
         )
         while True:

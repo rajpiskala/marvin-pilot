@@ -1210,12 +1210,19 @@ def recheck_operation(
     *,
     strict_concurrency: bool,
     expected_revision: dict[str, Any] | None = None,
+    echo_predecessor: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Repeat target checks immediately before a write and detect intervening edits."""
 
     operation = checked.operation
     if isinstance(operation, (CompleteOperation, CreateOperation)):
-        verify_echo_operation(operation, reader, now_ms=time.time_ns() // 1_000_000, applying=True)
+        verify_echo_operation(
+            operation,
+            reader,
+            now_ms=time.time_ns() // 1_000_000,
+            applying=True,
+            predecessor=echo_predecessor,
+        )
     series = {}
     if (
         operation.target.type == "project"

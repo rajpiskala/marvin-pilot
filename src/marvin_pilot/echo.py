@@ -273,7 +273,12 @@ def prepare_echo_link(
 
 
 def verify_echo_operation(
-    operation: CompleteOperation | CreateOperation, reader, *, now_ms: int, applying: bool = False
+    operation: CompleteOperation | CreateOperation,
+    reader,
+    *,
+    now_ms: int,
+    applying: bool = False,
+    predecessor: dict[str, Any] | None = None,
 ) -> None:
     link = operation.echoContinuation
     if link is None:
@@ -296,6 +301,8 @@ def verify_echo_operation(
         raise LivePreconditionError("echo plan crossed a local day boundary; prepare it again")
     completed = date.fromisoformat(link.completedOn)
     if applying_successor:
+        if source != predecessor:
+            raise LivePreconditionError("echo predecessor changed after completion")
         if (
             source.get("done") is not True
             or source.get("day") != link.completedOn
