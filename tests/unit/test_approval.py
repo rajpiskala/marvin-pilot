@@ -76,7 +76,8 @@ def test_unattended_enable_names_the_verified_account_and_limit() -> None:
         output_stream=output,
     )
     assert output.getvalue() == (
-        "Enable unattended apply for pilot@example.com with maximum impact 10? "
+        "Enable unattended apply including daily echo completions and successor creation "
+        "for pilot@example.com with maximum impact 10? "
         "[y = enable, n = cancel] "
     )
 
@@ -86,7 +87,6 @@ def test_daily_echo_permission_is_visible_in_terminal_prompt() -> None:
     assert not confirm_unattended_enable(
         "pilot@example.com",
         10,
-        allow_daily_echo=True,
         input_stream=StringIO("n\n"),
         output_stream=output,
     )

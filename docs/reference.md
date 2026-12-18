@@ -955,22 +955,24 @@ was removed but the original was not reopened, use `revert` on the original appl
 receipt with `--only <completion-operation-id>`. Pilot checks the prior revert,
 deletion tombstone, original revision and absence of other successors first.
 
-Daily echo is interactive by default, even with unattended apply enabled. A human can
-opt in for the verified account (choose your own impact limit):
+The existing unattended switch includes daily echo pairs, including for accounts
+that enabled it before this change. No separate opt-in is needed. If unattended mode
+is off, a human must first enable it for the verified account and choose a limit:
 
 ```console
-marvin-pilot config unattended enable --max-impact 10 --allow-daily-echo
+marvin-pilot config unattended enable --max-impact 10
 marvin-pilot --engine database stage draft.json --output plan.json
 ```
 
 Check `ready` and `unattended.eligible`, review both operations per pair and get approval
 for that exact plan. Then use `marvin-pilot --engine database apply --unattended --require-digest DIGEST plan.json`
 with the digest returned by stage. The digest checks plan identity, not chat consent.
-Only a single strict-concurrency plan containing exclusively revision-locked daily pairs
-qualifies. Each pair costs two impact slots; the writes are not atomic. Stop and inspect
-the receipt on failure. Disable unattended apply or re-enable without the flag to remove
-the exception. Check it with `marvin-pilot config unattended show`. Remove the exception
-before downgrading: older versions reject the new configuration key.
+Use one strict-concurrency database plan, not a plan set. Each revision-locked pair
+can accompany ordinary eligible changes and costs two impact slots in addition to
+their impact. Series edits and container deletion still require interactive review.
+Writes are not atomic: stop and inspect the receipt on failure rather than retrying.
+Use `marvin-pilot config unattended disable` to require interactive review again.
+
 Any subsequent edit to the original, even an automated title prefix, blocks paired
 undo. Inspect the receipt and current records before planning a correction.
 

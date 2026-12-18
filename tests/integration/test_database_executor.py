@@ -123,8 +123,7 @@ def test_stage_daily_echo(engine, tmp_path, monkeypatch, count):
     assert result.exit_code == 0, (result.output, result.exception)
     payload = json.loads(result.stdout)
     assert payload["ready"] and payload["phases"][0]["live"]["errors"] == 0
-    assert not payload["unattended"]["eligible"]
-    assert "echo continuation requires review" in str(payload["unattended"]["blockers"])
+    assert payload["unattended"]["eligible"]
     assert len(payload["review"]["operations"]) == count * 2
     plan = parse_plan_bytes(path.read_bytes())
     assert plan.expectedAccount == draft.expectedAccount
@@ -139,7 +138,6 @@ def test_stage_daily_echo(engine, tmp_path, monkeypatch, count):
         assert successor.after.scheduledDate == "2026-11-21"
     assert not server.batches
 
-    config = config.model_copy(update={"unattended_allow_daily_echo": True})
     runner = CliRunner()
     staged = runner.invoke(cli.app, ["stage", str(path)])
     review = json.loads(staged.stdout)
@@ -163,7 +161,7 @@ def test_stage_daily_echo(engine, tmp_path, monkeypatch, count):
     for limits in (
         {"strict_concurrency": False},
         {"unattended_max_impact": 1},
-        {"unattended_allow_daily_echo": False},
+        {"unattended_enabled": False},
     ):
         with monkeypatch.context() as patch:
             limited = config.model_copy(update=limits)
@@ -184,27 +182,26 @@ def test_stage_daily_echo(engine, tmp_path, monkeypatch, count):
         assert server.documents[source.echoContinuation.successorId]["echoId"] == source.target.id
 
 
-@pytest.mark.parametrize("blocker", ["exact source revision", "separate plan"])
-def test_unattended_echo_eligibility_guards(engine, tmp_path, monkeypatch, blocker):
+@pytest.mark.parametrize("case", ["legacy", "over-limit", "success", "conflict"])
+def test_unattended_mixed_echo(engine, tmp_path, monkeypatch, case):
     server, client = engine
     draft, now = echo_draft(engine)
     raw = draft.model_dump(mode="json", exclude_unset=True)
-    if blocker == "separate plan":
-        raw["operations"].append(
-            {
-                "operationId": "unrelated",
-                "action": "create",
-                "target": {"type": "task"},
-                "after": {"title": "Ordinary task"},
-                "reason": "Test mixed plan.",
-            }
-        )
+    raw["operations"].append(
+        {
+            "operationId": "unrelated",
+            "action": "create",
+            "target": {"type": "task"},
+            "after": {"title": "Ordinary task"},
+            "reason": "Test mixed plan.",
+        }
+    )
     plan = prepare_draft(
         parse_draft_bytes(json.dumps(raw).encode()), SnapshotReader([], live=client), now_ms=now
     )
     value = json.loads(canonical_plan_bytes(plan))
-    if blocker == "exact source revision":
-        for op in value["operations"]:
+    if case == "legacy":
+        for op in value["operations"][:2]:
             op["echoContinuation"].pop("sourceRevision")
     path = tmp_path / "locked.json"
     path.write_text(json.dumps(value), encoding="utf-8")
@@ -212,22 +209,49 @@ def test_unattended_echo_eligibility_guards(engine, tmp_path, monkeypatch, block
         unattended_enabled=True,
         unattended_account_user_id="123456",
         history_dir=str(tmp_path / "history"),
-        unattended_allow_daily_echo=True,
+        unattended_max_impact=2 if case == "over-limit" else 3,
     )
     monkeypatch.setattr(cli, "_load_config_or_fail", lambda: config)
     monkeypatch.setattr(cli, "_client_from_config", lambda *_: client)
     monkeypatch.setattr(cli, "unix_milliseconds", lambda: now)
+    monkeypatch.setattr(client, "close", lambda: None)
+    monkeypatch.setattr("marvin_pilot.preflight.time.time_ns", lambda: now * 1_000_000)
+
+    def frozen_apply(*a, **kw):
+        return execute_apply(
+            *a, **kw, now_ms=lambda: now, wall_clock=lambda: datetime.fromtimestamp(now / 1000, UTC)
+        )
+
+    monkeypatch.setattr(cli, "execute_apply", frozen_apply)
     runner = CliRunner()
     staged = runner.invoke(cli.app, ["stage", str(path)])
     assert staged.exit_code == 0, staged.output
     payload = json.loads(staged.stdout)
-    assert payload["ready"] and not payload["unattended"]["eligible"]
-    assert blocker in str(payload["unattended"]["blockers"])
-    result = runner.invoke(
-        cli.app, ["apply", "--unattended", "--require-digest", payload["digest"], str(path)]
-    )
-    assert result.exit_code == PlanSemanticError.exit_code and blocker in result.output
-    assert not server.batches
+    assert payload["ready"] and payload["unattended"]["impact"] == 3
+    ordinary = plan.operations[-1].target.id
+    if case == "conflict":
+        server.conflict = ordinary
+    args = ["apply", "--unattended", "--require-digest", payload["digest"], str(path)]
+    result = runner.invoke(cli.app, args)
+    if case in {"legacy", "over-limit"}:
+        assert not payload["unattended"]["eligible"]
+        assert result.exit_code == PlanSemanticError.exit_code
+        if case == "legacy":
+            assert "exact source revision" in result.output
+        assert not server.batches
+        return
+    assert payload["unattended"]["eligible"]
+    assert server.documents["source"]["done"]
+    assert server.documents[plan.operations[1].target.id]["echoId"] == "source"
+    assert (ordinary in server.documents) == (case == "success")
+    if case == "conflict":
+        assert result.exit_code == PartialMutationError.exit_code
+        assert list((tmp_path / "history").glob("partial-*.json"))
+        writes = len(server.batches)
+        assert runner.invoke(cli.app, args).exit_code != 0
+        assert len(server.batches) == writes
+    else:
+        assert result.exit_code == 0
 
 
 def test_stage_locked_echo_preserves_review_digest(engine, tmp_path, monkeypatch):

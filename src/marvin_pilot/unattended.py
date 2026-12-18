@@ -61,15 +61,18 @@ def unattended_plan_blockers(
 
     blockers: list[str] = []
     # plan_io already enforces adjacent, disjoint completion/create pairs.
-    links = [getattr(op, "echoContinuation", None) for op in plan.operations]
-    if allow_daily_echo and any(links):
-        if not all(links):
-            blockers.append("daily echo pairs must be reviewed in a separate plan")
-        if any(link and not link.sourceRevision for link in links):
-            blockers.append("daily echo requires an exact source revision")
     for operation in plan.operations:
-        if not allow_daily_echo and getattr(operation, "echoContinuation", None) is not None:
-            blockers.append(f"[{operation.operationId}] echo continuation requires review")
+        link = getattr(operation, "echoContinuation", None)
+        if link is not None:
+            if not allow_daily_echo:
+                blockers.append(
+                    f"[{operation.operationId}] daily echo requires a single plan, "
+                    "strict concurrency and the database engine"
+                )
+            elif not link.sourceRevision:
+                blockers.append(
+                    f"[{operation.operationId}] daily echo requires an exact source revision"
+                )
         if operation.target.type == "recurringTask":
             blockers.append(
                 f"[{operation.operationId}] targets a recurring-task series; series changes "
