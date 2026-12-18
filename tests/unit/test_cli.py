@@ -1426,12 +1426,14 @@ def test_config_unattended_enable_pins_verified_account(
     isolated_app_dirs: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     client = CliMarvinClient({})
-    confirmations: list[tuple[str, int]] = []
+    confirmations: list[tuple[str, int, bool]] = []
     monkeypatch.setattr(cli_module, "_client_from_config", lambda *_args: client)
     monkeypatch.setattr(
         cli_module,
         "confirm_unattended_enable",
-        lambda email, limit, *, allow_daily_echo: confirmations.append((email, limit)) or True,
+        lambda email, limit, *, allow_daily_echo: (
+            confirmations.append((email, limit, allow_daily_echo)) or True
+        ),
     )
 
     result = runner.invoke(
@@ -1441,7 +1443,7 @@ def test_config_unattended_enable_pins_verified_account(
     shown = runner.invoke(app, ["config", "unattended", "show"])
 
     assert result.exit_code == 0
-    assert confirmations == [("pilot@example.com", 7)]
+    assert confirmations == [("pilot@example.com", 7, False)]
     assert client.connection_checks == 1
     assert client.closed
     assert "Verified account: pilot@example.com" in result.stdout
@@ -1450,6 +1452,7 @@ def test_config_unattended_enable_pins_verified_account(
     assert "Daily echo: no" in shown.stdout
     opted = runner.invoke(app, ["config", "unattended", "enable", "--allow-daily-echo"])
     assert opted.exit_code == 0
+    assert confirmations[-1][2] is True
     assert "Daily echo: yes" in runner.invoke(app, ["config", "unattended", "show"]).stdout
     assert "Account user ID: 123456" in shown.stdout
 
