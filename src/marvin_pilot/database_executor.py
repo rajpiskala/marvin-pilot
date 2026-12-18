@@ -270,6 +270,9 @@ def execute_database_apply(
                         checked,
                         client,
                         strict_concurrency=checked_plan.strict_concurrency,
+                        echo_predecessor=receipts[op.dependsOnOperations[0]].afterDocument
+                        if isinstance(op, CreateOperation) and op.echoContinuation
+                        else None,
                         expected_revision=expected_revision
                         if checked.prior_same_target_operation_id
                         else None,

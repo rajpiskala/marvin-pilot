@@ -2539,7 +2539,10 @@ def apply_command(
     def approve(result) -> bool:
         nonlocal apply_display
         preflight_display.stop()
-        assessment = assess_unattended(result)
+        assessment = assess_unattended(
+            result,
+            allow_daily_echo=config.strict_concurrency and isinstance(client, DatabaseMarvinClient),
+        )
         if unattended:
             assessment = enforce_unattended(
                 result,

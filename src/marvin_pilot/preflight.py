@@ -1210,12 +1210,19 @@ def recheck_operation(
     *,
     strict_concurrency: bool,
     expected_revision: dict[str, Any] | None = None,
+    echo_predecessor: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Repeat target checks immediately before a write and detect intervening edits."""
 
     operation = checked.operation
     if isinstance(operation, (CompleteOperation, CreateOperation)):
-        verify_echo_operation(operation, reader, now_ms=time.time_ns() // 1_000_000, applying=True)
+        verify_echo_operation(
+            operation,
+            reader,
+            now_ms=time.time_ns() // 1_000_000,
+            applying=True,
+            predecessor=echo_predecessor,
+        )
     series = {}
     if (
         operation.target.type == "project"
@@ -1224,6 +1231,24 @@ def recheck_operation(
         series_id = operation.target.recurrence.seriesId
         series[series_id] = reader.get_doc(series_id)
     current = reader.get_doc(operation.target.id)
+    if getattr(operation, "echoContinuation", None):
+        # The database executor refreshes target and parent for each isolated write.
+        parent_id = (
+            operation.after.parent.id
+            if isinstance(operation, CreateOperation) and operation.after.parent
+            else (current or {}).get("parentId")
+        )
+        if parent_id:
+            _verify_reference(
+                kind="parent",
+                reference_id=parent_id,
+                title_hint=None,
+                operation_id=operation.operationId,
+                reader=reader,
+                cache={},
+                planned_creates={},
+                destination=True,
+            )
     if isinstance(operation, CreateOperation):
         if current is not None:
             raise LivePreconditionError(

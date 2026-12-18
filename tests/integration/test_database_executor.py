@@ -166,6 +166,8 @@ def test_stage_daily_echo(engine, tmp_path, monkeypatch, count):
         with monkeypatch.context() as patch:
             limited = config.model_copy(update=limits)
             patch.setattr(cli, "_load_config_or_fail", lambda cfg=limited: cfg)
+            limited_stage = json.loads(runner.invoke(cli.app, ["stage", str(path)]).stdout)
+            assert limited_stage["ready"] and not limited_stage["unattended"]["eligible"]
             assert runner.invoke(cli.app, args).exit_code == PlanSemanticError.exit_code
     with monkeypatch.context() as patch:
         patch.setattr(cli, "_client_from_config", lambda *_: client.api)
@@ -182,7 +184,7 @@ def test_stage_daily_echo(engine, tmp_path, monkeypatch, count):
         assert server.documents[source.echoContinuation.successorId]["echoId"] == source.target.id
 
 
-@pytest.mark.parametrize("case", ["legacy", "over-limit", "success", "conflict"])
+@pytest.mark.parametrize("case", ["legacy", "over-limit", "subtask", "success", "conflict"])
 def test_unattended_mixed_echo(engine, tmp_path, monkeypatch, case):
     server, client = engine
     draft, now = echo_draft(engine)
@@ -196,6 +198,8 @@ def test_unattended_mixed_echo(engine, tmp_path, monkeypatch, case):
             "reason": "Test mixed plan.",
         }
     )
+    if case == "subtask":
+        raw["operations"][-1]["after"]["subtasks"] = [{"id": "step", "title": "First step"}]
     plan = prepare_draft(
         parse_draft_bytes(json.dumps(raw).encode()), SnapshotReader([], live=client), now_ms=now
     )
@@ -227,13 +231,13 @@ def test_unattended_mixed_echo(engine, tmp_path, monkeypatch, case):
     staged = runner.invoke(cli.app, ["stage", str(path)])
     assert staged.exit_code == 0, staged.output
     payload = json.loads(staged.stdout)
-    assert payload["ready"] and payload["unattended"]["impact"] == 3
+    assert payload["ready"] and payload["unattended"]["impact"] == (4 if case == "subtask" else 3)
     ordinary = plan.operations[-1].target.id
     if case == "conflict":
         server.conflict = ordinary
     args = ["apply", "--unattended", "--require-digest", payload["digest"], str(path)]
     result = runner.invoke(cli.app, args)
-    if case in {"legacy", "over-limit"}:
+    if case in {"legacy", "over-limit", "subtask"}:
         assert not payload["unattended"]["eligible"]
         assert result.exit_code == PlanSemanticError.exit_code
         if case == "legacy":
@@ -248,10 +252,57 @@ def test_unattended_mixed_echo(engine, tmp_path, monkeypatch, case):
         assert result.exit_code == PartialMutationError.exit_code
         assert list((tmp_path / "history").glob("partial-*.json"))
         writes = len(server.batches)
-        assert runner.invoke(cli.app, args).exit_code != 0
+        replay = runner.invoke(cli.app, args)
+        assert replay.exit_code == PlanSemanticError.exit_code
+        assert "already recorded as 'partial'" in replay.output
         assert len(server.batches) == writes
     else:
         assert result.exit_code == 0
+
+
+@pytest.mark.parametrize("race", ["before-completion", "before-create", "source-edit"])
+def test_echo_rechecks_before_each_write(engine, tmp_path, monkeypatch, race):
+    server, client = engine
+    draft, now = echo_draft(engine)
+    server.documents["source"]["parentId"] = "parent"
+    server.documents["parent"] = {
+        "db": "Categories",
+        "type": "project",
+        "title": "Parent",
+        "_id": "parent",
+        "_rev": "1-parent",
+    }
+    plan = prepare_draft(draft, SnapshotReader([], live=client), now_ms=now)
+    monkeypatch.setattr("marvin_pilot.preflight.time.time_ns", lambda: now * 1_000_000)
+    prefetch = client.prefetch_operations
+    approved = False
+
+    def approve(_):
+        nonlocal approved
+        approved = True
+        return True
+
+    def intervene(operations):
+        if approved and (operations[0].action == "complete") == (race == "before-completion"):
+            if race == "source-edit":
+                server.documents["source"].update(_rev="3-edit", title="Concurrent rename")
+            else:
+                server.documents["parent"].update(_rev="2-trash", deletedAt=now)
+        prefetch(operations)
+
+    monkeypatch.setattr(client, "prefetch_operations", intervene)
+    with pytest.raises(PartialMutationError):
+        execute_apply(
+            plan,
+            canonical_plan_bytes(plan),
+            client=client,
+            history=HistoryStore(tmp_path / "history"),
+            approve=approve,
+            now_ms=lambda: now,
+            wall_clock=lambda: datetime.fromtimestamp(now / 1000, UTC),
+        )
+    assert len(server.batches) == (0 if race == "before-completion" else 1)
+    assert plan.operations[1].target.id not in server.documents
 
 
 def test_stage_locked_echo_preserves_review_digest(engine, tmp_path, monkeypatch):
