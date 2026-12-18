@@ -396,10 +396,10 @@ class DatabaseMarvinClient:
     def get_labels(self):
         return self.api.get_labels()
 
-    def get_echo_context(self, source_id, series_id):
-        """Fresh reads of the exact occurrence, recurrence, and native pause settings."""
+    def get_echo_documents(self, source_id, series_id, extra_ids=()):
+        """Read all known echo locks together, bypassing the hierarchy cache."""
         pause_ids = ("rtAllPaused", f"rtPaused.{series_id}")
-        documents = self.get_documents([source_id, series_id, *pause_ids])
+        documents = self.get_documents([source_id, series_id, *pause_ids, *extra_ids])
         paused = False
         for identifier in pause_ids:
             setting = documents[identifier]
@@ -407,6 +407,19 @@ class DatabaseMarvinClient:
                 if setting.get("db") != "ProfileItems" or setting.get("_conflicts"):
                     raise LivePreconditionError("cannot verify echo recurrence pause settings")
                 paused |= bool(setting.get("val"))
+        return documents, paused
+
+    def get_echo_context(self, source_id, series_id):
+        """Fresh reads of the exact occurrence, recurrence, and native pause settings."""
+        documents, paused = self.get_echo_documents(source_id, series_id)
+        return (
+            documents[source_id],
+            documents[series_id],
+            self.get_echo_siblings(source_id, series_id),
+            paused,
+        )
+
+    def get_echo_siblings(self, source_id, series_id):
         siblings = self.database.find({"db": "Tasks", "recurringTaskId": series_id, "done": False})
         linked = self.database.find({"db": "Tasks", "echoId": source_id})
         unique = {}
@@ -414,7 +427,7 @@ class DatabaseMarvinClient:
             if not item.get("_id") or unique.setdefault(item["_id"], item) != item:
                 raise LivePreconditionError("inconsistent echo successor reads")
         siblings = [item for item in unique.values() if item.get("deletedAt") in (None, "")]
-        return documents[source_id], documents[series_id], siblings, paused
+        return siblings
 
     def get_today_items(self, day):
         self._require_account()

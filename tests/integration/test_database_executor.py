@@ -261,7 +261,15 @@ def test_unattended_mixed_echo(engine, tmp_path, monkeypatch, case):
 
 
 @pytest.mark.parametrize(
-    "race", ["before-completion", "before-create", "source-edit", "during-insert"]
+    "race",
+    [
+        "before-completion",
+        "before-create",
+        "source-edit",
+        "during-insert",
+        "late-edit",
+        "parent-conflict",
+    ],
 )
 def test_echo_rechecks_before_each_write(engine, tmp_path, monkeypatch, race):
     server, client = engine
@@ -286,6 +294,8 @@ def test_echo_rechecks_before_each_write(engine, tmp_path, monkeypatch, race):
 
     def intervene(operations):
         prefetch(operations)
+        if race in {"late-edit", "parent-conflict"}:
+            return
         if approved and (operations[0].action == "complete") == (race == "before-completion"):
             if race == "source-edit":
                 server.documents["source"].update(_rev="3-edit", title="Concurrent rename")
@@ -297,6 +307,18 @@ def test_echo_rechecks_before_each_write(engine, tmp_path, monkeypatch, race):
                 server.documents["parent"].update(_rev="2-trash", deletedAt=now)
 
     monkeypatch.setattr(client, "prefetch_operations", intervene)
+    get_context = client.get_echo_context
+
+    def change_after_context(*args):
+        context = get_context(*args)
+        if approved and len(server.batches) == 1:
+            if race == "late-edit":
+                server.documents["source"].update(_rev="3-edit", title="Late rename")
+            elif race == "parent-conflict":
+                server.documents["parent"]["_conflicts"] = ["1-other"]
+        return context
+
+    monkeypatch.setattr(client, "get_echo_context", change_after_context)
     with pytest.raises(PartialMutationError):
         execute_apply(
             plan,
@@ -314,6 +336,56 @@ def test_echo_rechecks_before_each_write(engine, tmp_path, monkeypatch, race):
         return
     assert len(server.batches) == (0 if race == "before-completion" else 1)
     assert plan.operations[1].target.id not in server.documents
+
+
+@pytest.mark.parametrize("change", ["rtAllPaused", "rtPaused.series", "template", "post-insert"])
+@pytest.mark.parametrize("phase", [0, 1])
+def test_echo_boundary_reads(engine, tmp_path, monkeypatch, change, phase):
+    server, client = engine
+    draft, now = echo_draft(engine)
+    server.documents["source"]["parentId"] = "parent"
+    server.documents["parent"] = {
+        "_id": "parent",
+        "db": "Categories",
+        "_rev": "1-parent",
+        "type": "project",
+        "title": "Parent",
+    }
+    plan = prepare_draft(draft, SnapshotReader([], live=client), now_ms=now)
+    monkeypatch.setattr("marvin_pilot.preflight.time.time_ns", lambda: now * 1_000_000)
+    read = client.get_echo_documents
+
+    def change_at_boundary(source, series, extra_ids=()):
+        if "parent" in extra_ids and len(server.batches) == phase:
+            if change == "template":
+                server.documents["series"]["_rev"] = "2-changed"
+            elif change != "post-insert":
+                server.documents[change] = {
+                    "_id": change,
+                    "_rev": "1-pause",
+                    "db": "ProfileItems",
+                    "val": True,
+                }
+        if change == "post-insert" and len(server.batches) == 2:
+            if phase:
+                server.documents["parent"]["deletedAt"] = now
+            else:
+                server.documents[plan.operations[1].target.id]["_rev"] = "3-edited"
+        return read(source, series, extra_ids)
+
+    monkeypatch.setattr(client, "get_echo_documents", change_at_boundary)
+    with pytest.raises(PartialMutationError):
+        execute_apply(
+            plan,
+            canonical_plan_bytes(plan),
+            client=client,
+            history=HistoryStore(tmp_path / "history"),
+            approve=lambda _: True,
+            now_ms=lambda: now,
+            wall_clock=lambda: datetime.fromtimestamp(now / 1000, UTC),
+        )
+    assert len(server.batches) == (2 if change == "post-insert" else phase)
+    assert not list((tmp_path / "history").glob("applied-*.json"))
 
 
 def test_stage_locked_echo_preserves_review_digest(engine, tmp_path, monkeypatch):
