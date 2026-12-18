@@ -106,7 +106,14 @@ def test_stage_daily_echo(engine, tmp_path, monkeypatch, count):
         second["operationId"] = "finish-second"
         second["target"]["id"] = "second"
         raw["operations"].append(second)
-    monkeypatch.setattr(cli, "_load_config_or_fail", AppConfig)
+    config = AppConfig(
+        unattended_enabled=True,
+        unattended_account_user_id="123456",
+        history_dir=str(tmp_path / "history"),
+        unattended_max_impact=count * 2,
+    )
+    monkeypatch.setattr(cli, "_load_config_or_fail", lambda: config)
+    monkeypatch.setattr(client, "close", lambda: None)
     monkeypatch.setattr(cli, "_client_from_config", lambda *_: client)
     monkeypatch.setattr(cli, "unix_milliseconds", lambda: now)
     path = tmp_path / "locked.json"
@@ -131,6 +138,50 @@ def test_stage_daily_echo(engine, tmp_path, monkeypatch, count):
         assert successor.echoContinuation.sourceId == source.target.id
         assert successor.after.scheduledDate == "2026-11-21"
     assert not server.batches
+
+    config = config.model_copy(update={"unattended_allow_daily_echo": True})
+    runner = CliRunner()
+    staged = runner.invoke(cli.app, ["stage", str(path)])
+    review = json.loads(staged.stdout)
+    assert review["unattended"]["eligible"]
+    assert review["unattended"]["impact"] == count * 2
+    args = ["apply", "--unattended", str(path)]
+
+    def frozen_apply(*a, **kw):
+        return execute_apply(
+            *a, **kw, now_ms=lambda: now, wall_clock=lambda: datetime.fromtimestamp(now / 1000, UTC)
+        )
+
+    monkeypatch.setattr(cli, "execute_apply", frozen_apply)
+    monkeypatch.setattr("marvin_pilot.preflight.time.time_ns", lambda: now * 1_000_000)
+    assert "--require-digest" in runner.invoke(cli.app, args).output
+    assert (
+        "differs"
+        in runner.invoke(cli.app, [*args, "--require-digest", "sha256:" + "0" * 64]).output
+    )
+    args += ["--require-digest", review["digest"]]
+    for limits in (
+        {"strict_concurrency": False},
+        {"unattended_max_impact": 1},
+        {"unattended_allow_daily_echo": False},
+    ):
+        with monkeypatch.context() as patch:
+            limited = config.model_copy(update=limits)
+            patch.setattr(cli, "_load_config_or_fail", lambda cfg=limited: cfg)
+            assert runner.invoke(cli.app, args).exit_code == PlanSemanticError.exit_code
+    with monkeypatch.context() as patch:
+        patch.setattr(cli, "_client_from_config", lambda *_: client.api)
+        assert "requires the database engine" in runner.invoke(cli.app, args).output
+    server.documents["source"]["_rev"] = "2-stale"
+    assert runner.invoke(cli.app, args).exit_code == LivePreconditionError.exit_code
+    server.documents["source"]["_rev"] = "1-source"
+    assert not server.batches
+    applied = runner.invoke(cli.app, args)
+    assert applied.exit_code == 0, (applied.stderr, applied.exception)
+    assert len(list((tmp_path / "history").glob("applied-*.json"))) == 1
+    for source in plan.operations[::2]:
+        assert server.documents[source.target.id]["done"]
+        assert server.documents[source.echoContinuation.successorId]["echoId"] == source.target.id
 
 
 def test_stage_locked_echo_preserves_review_digest(engine, tmp_path, monkeypatch):

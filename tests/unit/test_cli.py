@@ -1447,12 +1447,17 @@ def test_config_unattended_enable_pins_verified_account(
     assert "Verified account: pilot@example.com" in result.stdout
     assert "Enabled: yes" in shown.stdout
     assert "Maximum impact: 7" in shown.stdout
+    assert "Daily echo: no" in shown.stdout
+    opted = runner.invoke(app, ["config", "unattended", "enable", "--allow-daily-echo"])
+    assert opted.exit_code == 0
+    assert "Daily echo: yes" in runner.invoke(app, ["config", "unattended", "show"]).stdout
     assert "Account user ID: 123456" in shown.stdout
 
     disabled = runner.invoke(app, ["config", "unattended", "disable"])
     shown_after = runner.invoke(app, ["config", "unattended", "show"])
     assert disabled.exit_code == 0
     assert "Enabled: no" in shown_after.stdout
+    assert "Daily echo: no" in shown_after.stdout
     assert "Account user ID: not pinned" in shown_after.stdout
 
 

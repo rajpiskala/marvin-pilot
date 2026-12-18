@@ -47,6 +47,7 @@ class AppConfig(BaseModel):
     max_operations: StrictInt = Field(default=500, ge=1, le=500)
     large_plan_warning_operations: StrictInt = Field(default=100, ge=1, le=500)
     unattended_enabled: StrictBool = False
+    unattended_allow_daily_echo: StrictBool = False
     unattended_max_impact: StrictInt = Field(default=DEFAULT_UNATTENDED_MAX_IMPACT, ge=1, le=500)
     unattended_account_user_id: StrictStr = ""
 
@@ -152,6 +153,7 @@ def config_as_toml(config: AppConfig) -> str:
         f"max_operations = {values['max_operations']}",
         f"large_plan_warning_operations = {values['large_plan_warning_operations']}",
         f"unattended_enabled = {str(values['unattended_enabled']).lower()}",
+        f"unattended_allow_daily_echo = {str(values['unattended_allow_daily_echo']).lower()}",
         f"unattended_max_impact = {values['unattended_max_impact']}",
         f"unattended_account_user_id = {_toml_string(values['unattended_account_user_id'])}",
     ]
