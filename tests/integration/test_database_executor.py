@@ -184,6 +184,52 @@ def test_stage_daily_echo(engine, tmp_path, monkeypatch, count):
         assert server.documents[source.echoContinuation.successorId]["echoId"] == source.target.id
 
 
+@pytest.mark.parametrize("blocker", ["exact source revision", "separate plan"])
+def test_unattended_echo_eligibility_guards(engine, tmp_path, monkeypatch, blocker):
+    server, client = engine
+    draft, now = echo_draft(engine)
+    raw = draft.model_dump(mode="json", exclude_unset=True)
+    if blocker == "separate plan":
+        raw["operations"].append(
+            {
+                "operationId": "unrelated",
+                "action": "create",
+                "target": {"type": "task"},
+                "after": {"title": "Ordinary task"},
+                "reason": "Test mixed plan.",
+            }
+        )
+    plan = prepare_draft(
+        parse_draft_bytes(json.dumps(raw).encode()), SnapshotReader([], live=client), now_ms=now
+    )
+    value = json.loads(canonical_plan_bytes(plan))
+    if blocker == "exact source revision":
+        for op in value["operations"]:
+            op["echoContinuation"].pop("sourceRevision")
+    path = tmp_path / "locked.json"
+    path.write_text(json.dumps(value), encoding="utf-8")
+    config = AppConfig(
+        unattended_enabled=True,
+        unattended_account_user_id="123456",
+        history_dir=str(tmp_path / "history"),
+        unattended_allow_daily_echo=True,
+    )
+    monkeypatch.setattr(cli, "_load_config_or_fail", lambda: config)
+    monkeypatch.setattr(cli, "_client_from_config", lambda *_: client)
+    monkeypatch.setattr(cli, "unix_milliseconds", lambda: now)
+    runner = CliRunner()
+    staged = runner.invoke(cli.app, ["stage", str(path)])
+    assert staged.exit_code == 0, staged.output
+    payload = json.loads(staged.stdout)
+    assert payload["ready"] and not payload["unattended"]["eligible"]
+    assert blocker in str(payload["unattended"]["blockers"])
+    result = runner.invoke(
+        cli.app, ["apply", "--unattended", "--require-digest", payload["digest"], str(path)]
+    )
+    assert result.exit_code == PlanSemanticError.exit_code and blocker in result.output
+    assert not server.batches
+
+
 def test_stage_locked_echo_preserves_review_digest(engine, tmp_path, monkeypatch):
     server, client = engine
     plan, now = echo_plan(engine)

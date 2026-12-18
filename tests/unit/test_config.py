@@ -50,6 +50,7 @@ def test_config_renderer_is_stable_toml() -> None:
     assert "strict_concurrency = true" in rendered
     assert "large_plan_warning_operations = 100\n" in rendered
     assert "unattended_enabled = false\n" in rendered
+    assert "unattended_allow_daily_echo" not in rendered
     assert "unattended_max_impact = 10\n" in rendered
     assert rendered.endswith('unattended_account_user_id = ""\n')
 

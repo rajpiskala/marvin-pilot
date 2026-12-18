@@ -969,7 +969,8 @@ with the digest returned by stage. The digest checks plan identity, not chat con
 Only a single strict-concurrency plan containing exclusively revision-locked daily pairs
 qualifies. Each pair costs two impact slots; the writes are not atomic. Stop and inspect
 the receipt on failure. Disable unattended apply or re-enable without the flag to remove
-the exception. Check it with `marvin-pilot config unattended show`.
+the exception. Check it with `marvin-pilot config unattended show`. Remove the exception
+before downgrading: older versions reject the new configuration key.
 Any subsequent edit to the original, even an automated title prefix, blocks paired
 undo. Inspect the receipt and current records before planning a correction.
 
