@@ -3317,7 +3317,9 @@ def config_unattended_enable(
             "Two writes per pair; partial failure may require manual recovery."
         )
     try:
-        approved = confirm_unattended_enable(account.account_email, max_impact)
+        approved = confirm_unattended_enable(
+            account.account_email, max_impact, allow_daily_echo=allow_daily_echo
+        )
     except MarvinPilotError as exc:
         _fail(exc)
     if not approved:

@@ -108,6 +108,7 @@ def confirm_unattended_enable(
     account_email: str,
     max_impact: int,
     *,
+    allow_daily_echo: bool = False,
     input_stream: TextIO | None = None,
     output_stream: TextIO | None = None,
 ) -> bool:
@@ -123,8 +124,11 @@ def confirm_unattended_enable(
                 output_stream = output_stream or terminal_output
         if output_stream is None:
             output_stream = sys.stderr
+        scope = (
+            " including daily echo completions and successor creation" if allow_daily_echo else ""
+        )
         prompt = (
-            f"Enable unattended apply for {account_email} with maximum impact "
+            f"Enable unattended apply{scope} for {account_email} with maximum impact "
             f"{max_impact}? [y = enable, n = cancel] "
         )
         while True:

@@ -1431,7 +1431,7 @@ def test_config_unattended_enable_pins_verified_account(
     monkeypatch.setattr(
         cli_module,
         "confirm_unattended_enable",
-        lambda email, limit: confirmations.append((email, limit)) or True,
+        lambda email, limit, *, allow_daily_echo: confirmations.append((email, limit)) or True,
     )
 
     result = runner.invoke(
@@ -1466,7 +1466,7 @@ def test_config_unattended_decline_changes_nothing(
 ) -> None:
     client = CliMarvinClient({})
     monkeypatch.setattr(cli_module, "_client_from_config", lambda *_args: client)
-    monkeypatch.setattr(cli_module, "confirm_unattended_enable", lambda *_args: False)
+    monkeypatch.setattr(cli_module, "confirm_unattended_enable", lambda *_args, **_kwargs: False)
     result = runner.invoke(app, ["config", "unattended", "enable"])
     config = config_module.load_config(
         isolated_app_dirs / "roaming" / "marvin-pilot" / "config.toml"

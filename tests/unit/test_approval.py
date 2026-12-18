@@ -81,6 +81,18 @@ def test_unattended_enable_names_the_verified_account_and_limit() -> None:
     )
 
 
+def test_daily_echo_permission_is_visible_in_terminal_prompt() -> None:
+    output = StringIO()
+    assert not confirm_unattended_enable(
+        "pilot@example.com",
+        10,
+        allow_daily_echo=True,
+        input_stream=StringIO("n\n"),
+        output_stream=output,
+    )
+    assert "daily echo completions and successor creation" in output.getvalue()
+
+
 def test_terminal_requirement_accepts_standard_input_tty(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
