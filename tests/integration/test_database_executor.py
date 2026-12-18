@@ -260,7 +260,9 @@ def test_unattended_mixed_echo(engine, tmp_path, monkeypatch, case):
         assert result.exit_code == 0
 
 
-@pytest.mark.parametrize("race", ["before-completion", "before-create", "source-edit"])
+@pytest.mark.parametrize(
+    "race", ["before-completion", "before-create", "source-edit", "during-insert"]
+)
 def test_echo_rechecks_before_each_write(engine, tmp_path, monkeypatch, race):
     server, client = engine
     draft, now = echo_draft(engine)
@@ -283,12 +285,16 @@ def test_echo_rechecks_before_each_write(engine, tmp_path, monkeypatch, race):
         return True
 
     def intervene(operations):
+        prefetch(operations)
         if approved and (operations[0].action == "complete") == (race == "before-completion"):
             if race == "source-edit":
                 server.documents["source"].update(_rev="3-edit", title="Concurrent rename")
+            elif race == "during-insert":
+                server.after_write = lambda db: db.documents["parent"].update(
+                    _rev="2-trash", deletedAt=now
+                )
             else:
                 server.documents["parent"].update(_rev="2-trash", deletedAt=now)
-        prefetch(operations)
 
     monkeypatch.setattr(client, "prefetch_operations", intervene)
     with pytest.raises(PartialMutationError):
@@ -301,6 +307,11 @@ def test_echo_rechecks_before_each_write(engine, tmp_path, monkeypatch, race):
             now_ms=lambda: now,
             wall_clock=lambda: datetime.fromtimestamp(now / 1000, UTC),
         )
+    if race == "during-insert":
+        assert plan.operations[1].target.id in server.documents
+        partial = next((tmp_path / "history").glob("partial-*.json"))
+        assert HistoryStore(partial.parent).load(partial).operations[1].status == "unknown"
+        return
     assert len(server.batches) == (0 if race == "before-completion" else 1)
     assert plan.operations[1].target.id not in server.documents
 

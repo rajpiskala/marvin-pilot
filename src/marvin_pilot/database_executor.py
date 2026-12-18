@@ -12,7 +12,12 @@ from marvin_pilot.errors import AmbiguousMutationError, LivePreconditionError, P
 from marvin_pilot.field_registry import field_snapshot
 from marvin_pilot.history import rfc3339_utc
 from marvin_pilot.models.plan_v1 import CompleteOperation, CreateOperation, UpdateOperation
-from marvin_pilot.preflight import PreflightOperation, recheck_operation, revision_snapshot
+from marvin_pilot.preflight import (
+    PreflightOperation,
+    _verify_reference,
+    recheck_operation,
+    revision_snapshot,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -223,6 +228,21 @@ def reconciled_database_match(document, expected, deleted_revision):
     return without_revision(document) == without_revision(expected)
 
 
+def _check_echo_parent(client, operation, parent_id, documents):
+    if documents[parent_id] and documents[parent_id].get("_conflicts"):
+        raise LivePreconditionError("echo destination parent has conflicts")
+    _verify_reference(
+        kind="parent",
+        reference_id=parent_id,
+        title_hint=None,
+        operation_id=operation.operationId,
+        reader=client,
+        cache=documents,
+        planned_creates={},
+        destination=True,
+    )
+
+
 def execute_database_apply(
     checked_plan, handle, *, batches, client, history, wall_clock, progress=None
 ):
@@ -252,6 +272,7 @@ def execute_database_apply(
                     for candidate in prefetch:
                         recheck_operation(candidate, client, strict_concurrency=True)
             documents = []
+            echo_parent = None
             for checked in batch:
                 op = checked.operation
                 current_receipt = receipts[op.operationId]
@@ -279,6 +300,27 @@ def execute_database_apply(
                     )
                 )
                 current_receipt.beforeDocument = deepcopy(current)
+                # Echo writes are isolated. The context queries can outlive the
+                # hierarchy prefetch, so bypass its cache at the write boundary.
+                if getattr(op, "echoContinuation", None):
+                    parent_id = (
+                        op.after.parent.id
+                        if isinstance(op, CreateOperation) and op.after.parent
+                        else (current or {}).get("parentId")
+                    )
+                    if parent_id not in (None, "", "root", "unassigned"):
+                        echo_parent = parent_id
+                        keys = [parent_id]
+                        if isinstance(op, CreateOperation):
+                            keys.append(op.echoContinuation.sourceId)
+                        fresh = client.get_documents(keys)
+                        _check_echo_parent(client, op, parent_id, fresh)
+                        if (
+                            isinstance(op, CreateOperation)
+                            and fresh[op.echoContinuation.sourceId]
+                            != receipts[op.dependsOnOperations[0]].afterDocument
+                        ):
+                            raise LivePreconditionError("echo predecessor changed before insertion")
                 if database_eligible(checked):
                     documents.append(client.mutation_document(checked.compiled, current))
             if documents:
@@ -298,7 +340,10 @@ def execute_database_apply(
                 # Read every target before deciding which part of an uncertain batch committed.
                 ambiguous = True
             client.clear_read_cache()
-            after = client.get_documents([c.operation.target.id for c in batch])
+            readback_ids = [c.operation.target.id for c in batch]
+            if echo_parent:
+                readback_ids.append(echo_parent)
+            after = client.get_documents(readback_ids)
             sent = {doc["_id"]: doc for doc in documents}
             failures = []
             for checked in batch:
@@ -340,6 +385,8 @@ def execute_database_apply(
                     continue
                 link = getattr(op, "echoContinuation", None)
                 if link and op.action == "create":
+                    if echo_parent:
+                        _check_echo_parent(client, op, echo_parent, after)
                     original, template, siblings, paused = client.get_echo_context(
                         link.sourceId, link.seriesId
                     )
