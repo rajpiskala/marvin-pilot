@@ -554,6 +554,7 @@ def test_echo_prepare_apply_and_revert_recover_both_documents(
     assert server.documents["source"]["done"] is True
     assert server.documents["source"]["day"] == "2026-11-20"
     assert server.documents[next_id]["done"] is False
+    assert server.documents[next_id]["dueDate"] is None
     assert server.documents[next_id]["echoId"] == "source"
     assert server.documents[next_id]["recurringTaskId"] == "series"
     assert server.documents[next_id].get("customSection") == sections[1]

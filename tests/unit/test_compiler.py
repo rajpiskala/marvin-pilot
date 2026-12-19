@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from marvin_pilot.compiler import (
     affected_marvin_fields,
     compile_create,
@@ -105,6 +107,22 @@ def test_create_compiles_minimal_task_shape_and_defaults() -> None:
         "firstScheduled",
     }
     assert "updatedAt" not in compiled.desired_fields
+
+
+@pytest.mark.parametrize("kind", ["task", "project"])
+@pytest.mark.parametrize("fields", [{}, {"dueDate": None}, {"dueDate": "2026-08-20"}])
+def test_create_needs_no_missing_due_date_sync_write(kind: str, fields: dict) -> None:
+    value = json.loads(json.dumps(EXAMPLE_PLAN))
+    op = value["operations"][2]
+    value["operations"] = [op]
+    op["target"]["type"] = kind
+    op["after"] = {"title": "Example", "parent": op["after"]["parent"], **fields}
+    operation = parse_plan_bytes(json.dumps(value).encode()).operations[0]
+    compiled = compile_create(operation, NOW_MS)
+    assert compiled.desired_fields["dueDate"] == fields.get("dueDate")
+    assert compiled.payload["fieldUpdates"]["dueDate"] == NOW_MS
+    replica = json.loads(json.dumps(compiled.payload))
+    assert replica["dueDate"] == fields.get("dueDate")
 
 
 def test_create_without_schedule_stays_unassigned() -> None:

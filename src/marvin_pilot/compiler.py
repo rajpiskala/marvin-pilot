@@ -253,6 +253,10 @@ def compile_create(operation: CreateOperation, now_ms: int) -> CompiledMutation:
     if is_container:
         document["type"] = operation.target.type
     field_updates: dict[str, int] = {}
+    # Marvin maintenance backfills missing due dates. Emit the same null
+    # as an explicit clear so offline replicas need not make competing edits.
+    if operation.target.type in {"task", "project"}:
+        after.setdefault("dueDate", None)
     for plan_field, plan_value in after.items():
         marvin_field, marvin_value = compile_plan_field(plan_field, plan_value)
         if plan_field == "subtasks":
