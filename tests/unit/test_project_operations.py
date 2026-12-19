@@ -88,7 +88,8 @@ def test_project_create_compiles_categories_document() -> None:
         "createdAt": NOW_MS,
         "updatedAt": NOW_MS,
         "title": "Pilot project",
-        "fieldUpdates": {"title": NOW_MS},
+        "dueDate": None,
+        "fieldUpdates": {"title": NOW_MS, "dueDate": NOW_MS},
     }
     assert compiled.desired_fields["type"] == "project"
 
