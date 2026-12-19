@@ -111,7 +111,7 @@ def test_create_compiles_minimal_task_shape_and_defaults() -> None:
 
 @pytest.mark.parametrize("kind", ["task", "project"])
 @pytest.mark.parametrize("fields", [{}, {"dueDate": None}, {"dueDate": "2026-08-20"}])
-def test_create_needs_no_missing_due_date_sync_write(kind: str, fields: dict) -> None:
+def test_create_serializes_due_date_and_timestamp(kind: str, fields: dict) -> None:
     value = json.loads(json.dumps(EXAMPLE_PLAN))
     op = value["operations"][2]
     value["operations"] = [op]
