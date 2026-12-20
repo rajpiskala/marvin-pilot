@@ -58,6 +58,8 @@ def test_category_create_compiles_native_category_document() -> None:
     result = preflight_plan(plan, Reader({}), now_ms=1_788_550_400_000)
     assert result.operations[0].compiled.payload["db"] == "Categories"
     assert result.operations[0].compiled.payload["type"] == "category"
+    assert "dueDate" not in result.operations[0].compiled.payload
+    assert "dueDate" not in result.operations[0].compiled.payload["fieldUpdates"]
 
 
 def test_category_completion_is_rejected() -> None:
