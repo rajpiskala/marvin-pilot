@@ -1044,7 +1044,8 @@ def set_database_access_command() -> None:
         account = client.check_connection()
         typer.echo(f"Account: {account.account_email} ({account.account_user_id})")
         typer.confirm(
-            "DB credentials can read/write almost the whole account. Store experimental access?",
+            "Database credentials allow read and write access to almost the entire account. "
+            "Store them in the OS keyring?",
             default=False,
             abort=True,
         )
@@ -1069,7 +1070,9 @@ def set_database_access_command() -> None:
     finally:
         client.close()
     typer.echo(
-        "Stored account-bound database access in the OS keyring. Default API mode is unchanged."
+        "Stored database credentials for this account in the OS keyring. "
+        "In auto mode (the default), Pilot now uses the database for this account. "
+        "Use --engine api to select the public API."
     )
 
 

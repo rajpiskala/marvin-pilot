@@ -189,6 +189,10 @@ def test_database_setup_hides_password_pins_account_and_requires_db_identity(mon
         input="y\nhttps://db.test\ntest-db\nuser\nsynthetic-hidden-password\n",
     )
     assert (result.exit_code == 0) is matching
+    assert "read and write access to almost the entire account" in result.output
+    assert "experimental" not in result.output.lower()
+    assert ("In auto mode (the default)" in result.output) is matching
+    assert ("--engine api" in result.output) is matching
     assert "synthetic-hidden-password" not in result.output
     assert bool(saved) is matching
     if saved:
