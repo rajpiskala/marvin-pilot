@@ -26,7 +26,9 @@ from marvin_pilot.reverter import execute_revert
 NOW = 1_788_550_400_000
 
 
-def echo_draft(engine, *, timestamp="present", sections=(None, None), labels=(None, None)):
+def echo_draft(
+    engine, *, timestamp="present", sections=(None, None), labels=(None, None), weekly=False
+):
     server, _ = engine
     now = int(datetime(2026, 11, 21, 18, tzinfo=UTC).timestamp() * 1000)
     server.documents["source"] = {
@@ -56,6 +58,10 @@ def echo_draft(engine, *, timestamp="present", sections=(None, None), labels=(No
         "title": "Fictional daily echo",
         "timeEstimate": 600_000,
     }
+    server.documents["series"].update(repeat=1, weekDays=[2], customRecurrence="", endDate=None)
+    if weekly:
+        server.documents["source"]["day"] = "2026-11-15"
+        server.documents["series"].update(echoDays=7, weekDays=[4])
     for id_, section in zip(("source", "series"), sections, strict=True):
         if section is not None:
             server.documents[id_]["customSection"] = section
@@ -105,6 +111,7 @@ def test_stage_daily_echo(engine, tmp_path, monkeypatch, count):
         second = deepcopy(raw["operations"][0])
         second["operationId"] = "finish-second"
         second["target"]["id"] = "second"
+        second["completedAt"] = "2026-11-20T21:20:00-08:00"
         raw["operations"].append(second)
     config = AppConfig(
         unattended_enabled=True,
@@ -512,9 +519,10 @@ def test_stage_echo_refuses_unverifiable_continuation(engine, tmp_path, monkeypa
         assert expected[case] in result.stdout
 
 
+@pytest.mark.parametrize("weekly", [True, False])
 @pytest.mark.parametrize("timestamp", ["present", "null", "missing"])
 def test_echo_prepare_apply_and_revert_recover_both_documents(
-    engine, tmp_path, monkeypatch, timestamp
+    engine, tmp_path, monkeypatch, timestamp, weekly
 ):
     server, client = engine
     sections = ("one-off-section", "template-section") if timestamp != "present" else (None, None)
@@ -523,7 +531,10 @@ def test_echo_prepare_apply_and_revert_recover_both_documents(
         {"_id": "first-label", "groupId": "label-group"},
         {"_id": "second-label"},
     ]
-    plan, now = echo_plan(engine, timestamp=timestamp, sections=sections, labels=labels)
+    plan, now = echo_plan(
+        engine, timestamp=timestamp, sections=sections, labels=labels, weekly=weekly
+    )
+    plan = parse_plan_bytes(canonical_plan_bytes(plan))
     monkeypatch.setattr("marvin_pilot.preflight.time.time_ns", lambda: now * 1_000_000)
 
     def clock():
@@ -535,8 +546,12 @@ def test_echo_prepare_apply_and_revert_recover_both_documents(
     assert source.expectedUpdatedAt == (42 if timestamp == "present" else None)
     assert successor.after.customSectionId == sections[1]
     assert [label.id for label in successor.after.labels] == labels[1]
-    assert successor.after.scheduledDate == "2026-11-21"
+    assert successor.after.scheduledDate == ("2026-11-27" if weekly else "2026-11-21")
     assert successor.after.estimatedTimeDuration == "10m"
+    if weekly:
+        from marvin_pilot.unattended import unattended_plan_blockers
+
+        assert unattended_plan_blockers(plan, allow_daily_echo=True)
     assert validate_plan_live(plan, client, now_ms=now).valid
     archive = HistoryStore(tmp_path / "history")
     result = execute_apply(
@@ -586,16 +601,18 @@ def test_echo_prepare_apply_and_revert_recover_both_documents(
     )
     assert reverted.receipt.status == "reverted"
     assert next_id not in server.documents
+    assert server.documents["source"]["day"] == ("2026-11-15" if weekly else "2026-11-20")
     assert server.documents["source"]["done"] is False
     assert server.documents["source"].get("customSection") == sections[0]
     assert server.documents["source"]["labelIds"] == labels[0]
     assert server.documents["series"]["_rev"] == "1-series"
 
 
+@pytest.mark.parametrize("weekly", [True, False])
 @pytest.mark.parametrize("change", ["paused", "new-successor", "stale-revision", "date"])
-def test_echo_refuses_stale_context_without_writes(engine, change):
+def test_echo_refuses_stale_context_without_writes(engine, change, weekly):
     server, client = engine
-    plan, now = echo_plan(engine)
+    plan, now = echo_plan(engine, weekly=weekly)
     if change == "paused":
         server.documents["rtPaused.series"] = {
             "_id": "rtPaused.series",
@@ -616,6 +633,46 @@ def test_echo_refuses_stale_context_without_writes(engine, change):
     result = validate_plan_live(plan, client, now_ms=now)
     assert not result.valid
     assert not server.batches
+
+
+@pytest.mark.parametrize("open_count", [0, 5])
+def test_echo_project_requires_native_successor_and_children(engine, open_count):
+    server, client = engine
+    draft, now = echo_draft(engine)
+    draft.operations[0].target.type = "project"
+    server.documents["source"].update(db="Categories", type="project")
+    server.documents["source"].pop("done")
+    server.documents["series"].update(recurringType="project", echoDays=2)
+    for i in range(5):
+        key = f"child-{i}"
+        server.documents[key] = dict(
+            _id=key, _rev="1-child", db="Tasks", parentId="source", done=i >= open_count
+        )
+    reason = "5 open direct children" if open_count else "successor project"
+    with pytest.raises(LivePreconditionError, match=reason):
+        prepare_draft(draft, SnapshotReader([], live=client), now_ms=now)
+    assert not server.batches
+
+
+@pytest.mark.parametrize(
+    "field,value", [("repeat", 2), ("customRecurrence", "other"), ("limitToWeekdays", True)]
+)
+def test_seven_day_echo_rejects_extra_rules(engine, field, value):
+    server, client = engine
+    draft, now = echo_draft(engine, weekly=True)
+    server.documents["series"][field] = value
+    with pytest.raises(LivePreconditionError, match="restrictions"):
+        prepare_draft(draft, SnapshotReader([], live=client), now_ms=now)
+    assert not server.batches
+
+
+def test_weekly_echo_cannot_pose_as_daily(engine):
+    plan, _ = echo_plan(engine, weekly=True)
+    value = json.loads(canonical_plan_bytes(plan))
+    for operation in value["operations"]:
+        del operation["echoContinuation"]["intervalDays"]
+    with pytest.raises(PlanSemanticError, match="exact source"):
+        parse_plan_bytes(json.dumps(value).encode())
 
 
 def test_echo_plan_cannot_drop_or_unlink_reviewed_successor(engine):

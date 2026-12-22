@@ -131,7 +131,12 @@ def _validate_echo_pairs(plan: ChangePlanV1) -> None:
             or (operation.expectedUpdatedAt is None and link.sourceRevision is None)
             or operation.target.id != link.sourceId
             or operation.target.recurrence.seriesId != link.seriesId
-            or operation.target.recurrence.scheduledDate != link.completedOn
+            or operation.target.recurrence.scheduledDate > link.completedOn
+            or (
+                link.intervalDays == 1
+                and operation.target.recurrence.scheduledDate != link.completedOn
+            )
+            or (link.intervalDays == 7 and not link.sourceRevision)
             or operation.completedAt != link.completedAt
             or datetime.fromisoformat(operation.completedAt.replace("Z", "+00:00"))
             .date()

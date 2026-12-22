@@ -631,6 +631,31 @@ def prepare_draft(
                     f"target title is stale: expected {draft_operation.target.title!r}, "
                     f"found {title!r}"
                 )
+            if (
+                found_type == "project"
+                and draft_operation.action == "complete"
+                and draft_operation.target.recurrence is None
+                and document.get("echo")
+                and not document.get("done")
+            ):
+                # A project echo needs a new project AND independently stored
+                # descendants. A task pair or a source-only close would lose them.
+                children = getattr(reader.live, "get_children", None)
+                if callable(children):
+                    open_count = sum(
+                        1
+                        for child in children(target_id)
+                        if not child.get("deletedAt") and child.get("done") is not True
+                    )
+                    if open_count:
+                        raise LivePreconditionError(
+                            f"echo project has {open_count} open direct children; "
+                            "review them before completing the project in Marvin"
+                        )
+                raise LivePreconditionError(
+                    "complete this echo project in Marvin: Pilot cannot yet recreate "
+                    "the successor project and its template children"
+                )
             target = ExistingItemTarget(
                 type=draft_operation.target.type,
                 id=target_id,
@@ -724,7 +749,7 @@ def prepare_draft(
                 operationId=next_id,
                 action="create",
                 target=NewItemTarget(type="task", id=successor_id),
-                reason="Create the reviewed next occurrence of this one-day echo.",
+                reason=f"Create the reviewed next occurrence of this {link.intervalDays}-day echo.",
                 dependsOnOperations=[operation.operationId],
                 after=CreateTaskFields.model_validate(fields),
                 echoContinuation=link,

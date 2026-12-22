@@ -814,6 +814,15 @@
           "title": "Completedon",
           "type": "string"
         },
+        "intervalDays": {
+          "default": 1,
+          "enum": [
+            1,
+            7
+          ],
+          "title": "Intervaldays",
+          "type": "integer"
+        },
         "reviewedOn": {
           "title": "Reviewedon",
           "type": "string"

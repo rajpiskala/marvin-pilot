@@ -806,6 +806,7 @@ class DailyEchoLink(ClosedModel):
     completedAt: StrictStr
     successorDay: StrictStr
     timezone: StrictStr
+    intervalDays: Literal[1, 7] = 1
 
     @field_validator("sourceId", "seriesId", "seriesRevision", "successorId", "timezone")
     @classmethod
