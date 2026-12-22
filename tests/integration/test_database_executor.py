@@ -165,6 +165,32 @@ def test_stage_daily_echo(engine, tmp_path, monkeypatch, count):
         in runner.invoke(cli.app, [*args, "--require-digest", "sha256:" + "0" * 64]).output
     )
     args += ["--require-digest", review["digest"]]
+    # The daily and seven-day forecasts both clamp to today for old
+    # completions. The live cadence must independently block a forged pair.
+    if count == 1:
+        later = now + 9 * 86_400_000
+        server.documents["series"]["echoDays"] = 7
+        weekly = prepare_draft(draft, SnapshotReader([], live=client), now_ms=later)
+        assert weekly.operations[1].after.scheduledDate == "2026-11-30"
+        forged = json.loads(canonical_plan_bytes(weekly))
+        for operation in forged["operations"]:
+            del operation["echoContinuation"]["intervalDays"]
+        forged_path = tmp_path / "forged.json"
+        forged_path.write_bytes(canonical_plan_bytes(parse_plan_bytes(json.dumps(forged).encode())))
+        import hashlib
+
+        digest = "sha256:" + hashlib.sha256(forged_path.read_bytes()).hexdigest()
+        with monkeypatch.context() as patch:
+            patch.setattr(cli, "unix_milliseconds", lambda: later)
+            patch.setattr("marvin_pilot.preflight.time.time_ns", lambda: later * 1_000_000)
+            now, previous = later, now
+            denied = runner.invoke(
+                cli.app, ["apply", "--unattended", str(forged_path), "--require-digest", digest]
+            )
+            now = previous
+        assert "echo interval differs" in denied.output
+        assert not server.batches
+        server.documents["series"]["echoDays"] = 1
     for limits in (
         {"strict_concurrency": False},
         {"unattended_max_impact": 1},
@@ -519,10 +545,10 @@ def test_stage_echo_refuses_unverifiable_continuation(engine, tmp_path, monkeypa
         assert expected[case] in result.stdout
 
 
-@pytest.mark.parametrize("weekly", [True, False])
+@pytest.mark.parametrize("weekly,delay", [(True, 0), (True, 9), (False, 0)])
 @pytest.mark.parametrize("timestamp", ["present", "null", "missing"])
 def test_echo_prepare_apply_and_revert_recover_both_documents(
-    engine, tmp_path, monkeypatch, timestamp, weekly
+    engine, tmp_path, monkeypatch, timestamp, weekly, delay
 ):
     server, client = engine
     sections = ("one-off-section", "template-section") if timestamp != "present" else (None, None)
@@ -531,9 +557,11 @@ def test_echo_prepare_apply_and_revert_recover_both_documents(
         {"_id": "first-label", "groupId": "label-group"},
         {"_id": "second-label"},
     ]
-    plan, now = echo_plan(
+    draft, now = echo_draft(
         engine, timestamp=timestamp, sections=sections, labels=labels, weekly=weekly
     )
+    now += delay * 86_400_000
+    plan = prepare_draft(draft, SnapshotReader([], live=client), now_ms=now)
     plan = parse_plan_bytes(canonical_plan_bytes(plan))
     monkeypatch.setattr("marvin_pilot.preflight.time.time_ns", lambda: now * 1_000_000)
 
@@ -546,7 +574,8 @@ def test_echo_prepare_apply_and_revert_recover_both_documents(
     assert source.expectedUpdatedAt == (42 if timestamp == "present" else None)
     assert successor.after.customSectionId == sections[1]
     assert [label.id for label in successor.after.labels] == labels[1]
-    assert successor.after.scheduledDate == ("2026-11-27" if weekly else "2026-11-21")
+    expected_day = "2026-11-30" if delay else ("2026-11-27" if weekly else "2026-11-21")
+    assert successor.after.scheduledDate == expected_day
     assert successor.after.estimatedTimeDuration == "10m"
     if weekly:
         from marvin_pilot.unattended import unattended_plan_blockers
@@ -569,6 +598,7 @@ def test_echo_prepare_apply_and_revert_recover_both_documents(
     assert server.documents["source"]["done"] is True
     assert server.documents["source"]["day"] == "2026-11-20"
     assert server.documents[next_id]["done"] is False
+    assert server.documents[next_id]["day"] == expected_day
     assert server.documents[next_id]["dueDate"] is None
     assert server.documents[next_id]["echoId"] == "source"
     assert server.documents[next_id]["recurringTaskId"] == "series"
@@ -636,10 +666,20 @@ def test_echo_refuses_stale_context_without_writes(engine, change, weekly):
 
 
 @pytest.mark.parametrize("open_count", [0, 5])
-def test_echo_project_requires_native_successor_and_children(engine, open_count):
+@pytest.mark.parametrize("explicit", [True, False])
+def test_echo_project_requires_native_successor_and_children(engine, open_count, explicit):
     server, client = engine
     draft, now = echo_draft(engine)
     draft.operations[0].target.type = "project"
+    if explicit:
+        raw = draft.model_dump(mode="json", exclude_unset=True)
+        raw["operations"][0]["target"]["recurrence"] = {
+            "scope": "occurrence",
+            "seriesId": "series",
+            "seriesTitle": server.documents["series"]["title"],
+            "scheduledDate": server.documents["source"]["day"],
+        }
+        draft = parse_draft_bytes(json.dumps(raw).encode())
     server.documents["source"].update(db="Categories", type="project")
     server.documents["source"].pop("done")
     server.documents["series"].update(recurringType="project", echoDays=2)
@@ -648,22 +688,46 @@ def test_echo_project_requires_native_successor_and_children(engine, open_count)
         server.documents[key] = dict(
             _id=key, _rev="1-child", db="Tasks", parentId="source", done=i >= open_count
         )
-    reason = "5 open direct children" if open_count else "successor project"
+    reason = "open direct children: 5" if open_count else "successor project"
     with pytest.raises(LivePreconditionError, match=reason):
         prepare_draft(draft, SnapshotReader([], live=client), now_ms=now)
     assert not server.batches
 
 
-@pytest.mark.parametrize(
-    "field,value", [("repeat", 2), ("customRecurrence", "other"), ("limitToWeekdays", True)]
-)
-def test_seven_day_echo_rejects_extra_rules(engine, field, value):
+@pytest.mark.parametrize("old", [{"repeat": 2}, {"customRecurrence": "month on the last friday"}])
+def test_seven_day_echo_after_cadence_change(engine, old):
+    from marvin_pilot.field_registry import _cadence_to_marvin
+
     server, client = engine
     draft, now = echo_draft(engine, weekly=True)
-    server.documents["series"][field] = value
+    series = server.documents["series"]
+    series.update(old)
+    series.update(
+        _cadence_to_marvin({"type": "echo", "startDate": "2026-11-01", "daysAfterCompletion": 7})
+    )
+    plan = prepare_draft(draft, SnapshotReader([], live=client), now_ms=now)
+    assert plan.operations[1].after.scheduledDate == "2026-11-27"
+    assert validate_plan_live(plan, client, now_ms=now).valid
+
+
+def test_seven_day_echo_rejects_extra_rules(engine):
+    server, client = engine
+    draft, now = echo_draft(engine, weekly=True)
+    server.documents["series"]["limitToWeekdays"] = True
     with pytest.raises(LivePreconditionError, match="restrictions"):
         prepare_draft(draft, SnapshotReader([], live=client), now_ms=now)
     assert not server.batches
+
+
+def test_echo_interval_rejects_boolean(engine):
+    from marvin_pilot.errors import PlanSyntaxError
+
+    plan, _ = echo_plan(engine)
+    value = json.loads(canonical_plan_bytes(plan))
+    for operation in value["operations"]:
+        operation["echoContinuation"]["intervalDays"] = True
+    with pytest.raises(PlanSyntaxError, match="intervalDays"):
+        parse_plan_bytes(json.dumps(value).encode())
 
 
 def test_weekly_echo_cannot_pose_as_daily(engine):

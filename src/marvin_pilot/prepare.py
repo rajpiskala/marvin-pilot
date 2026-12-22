@@ -634,7 +634,10 @@ def prepare_draft(
             if (
                 found_type == "project"
                 and draft_operation.action == "complete"
-                and draft_operation.target.recurrence is None
+                and (
+                    draft_operation.target.recurrence is None
+                    or draft_operation.echoTimezone is not None
+                )
                 and document.get("echo")
                 and not document.get("done")
             ):
@@ -649,8 +652,8 @@ def prepare_draft(
                     )
                     if open_count:
                         raise LivePreconditionError(
-                            f"echo project has {open_count} open direct children; "
-                            "review them before completing the project in Marvin"
+                            f"echo project: open direct children: {open_count}; "
+                            "review before completing the project in Marvin"
                         )
                 raise LivePreconditionError(
                     "complete this echo project in Marvin: Pilot cannot yet recreate "

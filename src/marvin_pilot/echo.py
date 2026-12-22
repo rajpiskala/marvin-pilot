@@ -53,12 +53,13 @@ def forecast_daily_echo(
         raise LivePreconditionError(
             "daily echo requires an exact open occurrence and active series"
         )
+    # Marvin retains repeat and customRecurrence when changing cadence.
+    # Only echoDays determines the interval for type=echo.
     interval = series.get("echoDays", 1)
     if (
         paused
         or type(interval) is not int
         or interval not in (1, 7)
-        or (interval == 7 and (series.get("customRecurrence") or series.get("repeat", 1) != 1))
         or series.get("limitToWeekdays")
         or series.get("endDate")
     ):
