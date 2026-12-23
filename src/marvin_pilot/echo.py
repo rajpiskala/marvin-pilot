@@ -29,7 +29,7 @@ def forecast_daily_echo(
     today: date,
     paused: bool,
 ) -> DailyEchoForecast:
-    """Forecast an active one-day echo, without making or allowing writes."""
+    """Forecast a supported fixed-day echo without making writes."""
     source_id = source.get("_id")
     series_id = series.get("_id")
     if (
@@ -53,24 +53,32 @@ def forecast_daily_echo(
         raise LivePreconditionError(
             "daily echo requires an exact open occurrence and active series"
         )
+    # Marvin retains repeat and customRecurrence when changing cadence.
+    # Only echoDays determines the interval for type=echo.
     interval = series.get("echoDays", 1)
     if (
         paused
         or type(interval) is not int
-        or interval != 1
+        or interval not in (1, 7)
         or series.get("limitToWeekdays")
         or series.get("endDate")
     ):
         raise LivePreconditionError(
-            "only an unpaused one-day echo without an end date is supported"
+            "only an unpaused one-day or seven-day echo without restrictions is supported"
         )
-    if source.get("day") != completed_day.isoformat() or completed_day > today:
+    try:
+        scheduled = date.fromisoformat(source["day"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise LivePreconditionError("echo requires a scheduled occurrence") from exc
+    if scheduled > completed_day or completed_day > today:
+        raise LivePreconditionError("echo completion must fall between the scheduled day and today")
+    if interval == 1 and scheduled != completed_day:
         raise LivePreconditionError(
             "daily echo requires a completion date matching the current scheduled day"
         )
-    # Native backdated completion anchors the echo to the scheduled day, then
-    # clamps the successor to the device's present local day.
-    following_day = max(today, completed_day + timedelta(days=1))
+    # Echo intervals count local calendar days from actual completion, not
+    # from the occurrence's original day or a stored weekday preference.
+    following_day = max(today, completed_day + timedelta(days=interval))
     candidates = []
     for occurrence in open_occurrences:
         if occurrence.get("_id") == source_id:
@@ -243,6 +251,8 @@ def prepare_echo_link(
         raise LivePreconditionError("echo completion requires an exact source database revision")
     if source.get("_rev") != source_revision:
         raise LivePreconditionError("echo source changed during preparation; prepare again")
+    if source.get("day") != recurrence.scheduledDate:
+        raise LivePreconditionError("echo occurrence scheduled date changed")
     if (
         series.get("title") != recurrence.seriesTitle
         or source.get("title") != operation.target.title
@@ -268,6 +278,7 @@ def prepare_echo_link(
         completedAt=operation.completedAt,
         successorDay=forecast.day.isoformat(),
         timezone=timezone,
+        **({"intervalDays": 7} if series.get("echoDays") == 7 else {}),
     )
     return link, _simple_successor_fields(source, series, forecast.day, reader)
 
@@ -296,6 +307,8 @@ def verify_echo_operation(
         )
     if series["_rev"] != link.seriesRevision:
         raise LivePreconditionError("echo recurrence changed after review")
+    if series.get("echoDays", 1) != link.intervalDays:
+        raise LivePreconditionError("echo interval differs from reviewed continuation")
     today = echo_day(link.timezone, now_ms, link.completedAt)
     if today.isoformat() != link.reviewedOn:
         raise LivePreconditionError("echo plan crossed a local day boundary; prepare it again")

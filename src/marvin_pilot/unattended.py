@@ -64,7 +64,11 @@ def unattended_plan_blockers(
     for operation in plan.operations:
         link = getattr(operation, "echoContinuation", None)
         if link is not None:
-            if not allow_daily_echo:
+            if link.intervalDays != 1:
+                blockers.append(
+                    f"[{operation.operationId}] weekly echo requires interactive review"
+                )
+            elif not allow_daily_echo:
                 blockers.append(
                     f"[{operation.operationId}] daily echo requires a single plan, "
                     "strict concurrency and the database engine"

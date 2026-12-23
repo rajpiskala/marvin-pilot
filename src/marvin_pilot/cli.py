@@ -533,7 +533,7 @@ def prepare_command(
 
     With --live, task IDs resolve their current series and scheduled day, even after
     rollover. No date is guessed from an ID. Explicit recurrence metadata stays exact
-    and is still checked. To review a one-day echo completion and its new successor
+    and is still checked. To review a one-day or seven-day task echo and its new successor
     together, use --engine database and set echoTimezone on the draft completion.
     """
 
@@ -3046,9 +3046,10 @@ Recurrence targets and fields:
   - Series subtasks compile to Marvin's ordered subtaskList and are copied into newly generated
     occurrences. Generated occurrences use normal ordered task subtasks.
   - Echo occurrence deletion and ordinary completion stay blocked because they can affect the
-    next task. To prepare a reviewed one-day completion, use --engine database with
+    next task. To prepare a one-day or seven-day task echo, use --engine database with
     prepare --live and put echoTimezone (an IANA zone) and an explicit completedAt on the draft
     completion. Pilot previews and checks the completion and new successor separately.
+    Seven-day echoes require interactive review and count from the completion date.
     Existing successors and more complex cadences are not supported by this path.
 
 Cadence forms (every form requires startDate and accepts endDate: YYYY-MM-DD or null):

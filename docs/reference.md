@@ -933,18 +933,29 @@ Pilot checks the series before its final project read. The API update is not ato
 an edit made between that read and the write can still race the rename or undo.
 
 
-### Experimental one-day echo completion
+<a id="experimental-one-day-echo-completion"></a>
+
+### Experimental one-day and seven-day task echo completion
 
 An echo recurrence advances when its current instance is completed. Pilot does not silently
 complete only the source. To opt in to a reviewed continuation, use the database
 engine and put `"echoTimezone": "America/Los_Angeles"` (or the actual IANA zone) on that compact
 draft's `complete` operation. Supply the exact occurrence ID and a `completedAt` for its
-current scheduled date. `prepare --live` emits an explicitly linked completion and successor
+current scheduled date for daily echoes. For a seven-day echo, the completion may be
+on or after the scheduled date, through today. A task scheduled for the 15th but
+completed on the 20th generates its next occurrence on the 27th, not the 22nd.
+This is seven calendar days after completion, not a fixed weekday rule. A successor
+in the past rolls forward to today in the specified zone. Seven-day pairs require
+interactive review even when unattended mode is enabled.
+
+`prepare --live` emits an explicitly linked completion and successor
 create. The successor takes its custom Today section and verified labels (including grouped
 labels) from the recurrence template, not overrides on the old occurrence. Review both
 operations before applying with the same engine.
 
-The first version supports only an unpaused one-day series without an existing successor,
+Use native Marvin for project echoes: even after all children are done, the next
+project needs its own set of child records from the series template.
+Pilot supports only unpaused one-day or seven-day task echoes without an existing successor,
 weekday/end-date restrictions, or unsupported coupled fields. It does not support echo Trash,
 or history-only completion. It pins the occurrence's database revision even
 when Marvin provides no `updatedAt`, and rechecks the live series and successor state before

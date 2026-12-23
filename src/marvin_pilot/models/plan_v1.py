@@ -806,6 +806,14 @@ class DailyEchoLink(ClosedModel):
     completedAt: StrictStr
     successorDay: StrictStr
     timezone: StrictStr
+    intervalDays: Literal[1, 7] = 1
+
+    @field_validator("intervalDays", mode="before")
+    @classmethod
+    def strict_interval(cls, value: object) -> int:
+        if type(value) is not int:
+            raise ValueError("intervalDays must be an integer")
+        return value
 
     @field_validator("sourceId", "seriesId", "seriesRevision", "successorId", "timezone")
     @classmethod
